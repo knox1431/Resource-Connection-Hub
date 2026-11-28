@@ -1,0 +1,138 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: rch-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-rch}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-rch_dev_password_change_me}
+      POSTGRES_DB: ${POSTGRES_DB:-rch}
+    ports:
+      - "5432:5432"
+    volumes:
+      - rch_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-rch} -d ${POSTGRES_DB:-rch}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: rch-redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    container_name: rch-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-rch}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-rch_dev_password_change_me}
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  test-provider:
+    build:
+      context: ./test_provider
+    container_name: rch-test-provider
+    environment:
+      TEST_PROVIDER_PORT: "8100"
+    ports:
+      - "8100:8100"
+    profiles: ["app", "test"]
+
+  backend:
+    build:
+      context: ./backend
+    container_name: rch-backend
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-rch}:${POSTGRES_PASSWORD:-rch_dev_password_change_me}@postgres:5432/${POSTGRES_DB:-rch}
+      REDIS_URL: redis://redis:6379/0
+      RABBITMQ_URL: amqp://${RABBITMQ_USER:-rch}:${RABBITMQ_PASSWORD:-rch_dev_password_change_me}@rabbitmq:5672/
+      RCH_ENCRYPTION_KEY: ${RCH_ENCRYPTION_KEY:-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=}
+      RCH_JWT_SECRET: ${RCH_JWT_SECRET:-dev-only-jwt-secret-change-in-production-minimum-32-bytes}
+      RCH_ALLOW_LOOPBACK_TEST_PROVIDER: ${RCH_ALLOW_LOOPBACK_TEST_PROVIDER:-true}
+      RCH_ALLOWED_TEST_HOSTS: ${RCH_ALLOWED_TEST_HOSTS:-test-provider,localhost,127.0.0.1}
+      OTEL_SERVICE_NAME: rch-backend
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    profiles: ["app"]
+
+  worker:
+    build:
+      context: ./backend
+    container_name: rch-worker
+    command: ["python", "-m", "app.worker"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-rch}:${POSTGRES_PASSWORD:-rch_dev_password_change_me}@postgres:5432/${POSTGRES_DB:-rch}
+      REDIS_URL: redis://redis:6379/0
+      RABBITMQ_URL: amqp://${RABBITMQ_USER:-rch}:${RABBITMQ_PASSWORD:-rch_dev_password_change_me}@rabbitmq:5672/
+      RCH_ENCRYPTION_KEY: ${RCH_ENCRYPTION_KEY:-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=}
+      RCH_JWT_SECRET: ${RCH_JWT_SECRET:-dev-only-jwt-secret-change-in-production-minimum-32-bytes}
+      RCH_ALLOW_LOOPBACK_TEST_PROVIDER: ${RCH_ALLOW_LOOPBACK_TEST_PROVIDER:-true}
+      RCH_ALLOWED_TEST_HOSTS: ${RCH_ALLOWED_TEST_HOSTS:-test-provider,localhost,127.0.0.1}
+      OTEL_SERVICE_NAME: rch-worker
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    profiles: ["app"]
+
+  scheduler:
+    build:
+      context: ./backend
+    container_name: rch-scheduler
+    command: ["python", "-m", "app.scheduler"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-rch}:${POSTGRES_PASSWORD:-rch_dev_password_change_me}@postgres:5432/${POSTGRES_DB:-rch}
+      REDIS_URL: redis://redis:6379/0
+      RABBITMQ_URL: amqp://${RABBITMQ_USER:-rch}:${RABBITMQ_PASSWORD:-rch_dev_password_change_me}@rabbitmq:5672/
+      RCH_ENCRYPTION_KEY: ${RCH_ENCRYPTION_KEY:-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=}
+      RCH_JWT_SECRET: ${RCH_JWT_SECRET:-dev-only-jwt-secret-change-in-production-minimum-32-bytes}
+      RCH_ALLOW_LOOPBACK_TEST_PROVIDER: ${RCH_ALLOW_LOOPBACK_TEST_PROVIDER:-true}
+      RCH_ALLOWED_TEST_HOSTS: ${RCH_ALLOWED_TEST_HOSTS:-test-provider,localhost,127.0.0.1}
+      OTEL_SERVICE_NAME: rch-scheduler
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    profiles: ["app"]
+
+  frontend:
+    build:
+      context: ./frontend
+    container_name: rch-frontend
+    environment:
+      NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://localhost:8000}
+    ports:
+      - "3000:3000"
+    depends_on:
+      - backend
+    profiles: ["app"]
+
+volumes:
+  rch_postgres_data:
