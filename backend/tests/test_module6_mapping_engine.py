@@ -155,3 +155,178 @@ def test_assisted_high_impact_mapping_requires_review_before_activation(
     act = client.post(f"/api/v1/mappings/{m_id}/activate", headers=headers)
     assert act.status_code == 200
     assert act.json()["status"] == "active"
+
+
+def test_provider_payload_mapping_hubspot_odoo_and_erpnext(
+    client: TestClient, test_provider_url: str
+) -> None:
+    headers, conn_id = _create_conn_and_active_def(
+        client, test_provider_url, auth_method="api_key", conn_name="Multi-Provider Map Conn"
+    )
+
+    # 1. HubSpot Deal nested properties.* + map_enum + to_number + iso_datetime
+    hs_map = client.post(
+        "/api/v1/mappings",
+        headers=headers,
+        json={
+            "connection_id": conn_id,
+            "external_resource": "deals",
+            "canonical_entity_type": "sales_order",
+            "rules": [
+                {"source_field": "id", "target_field": "order_number", "transform": "to_string"},
+                {
+                    "source_field": "properties.dealstage",
+                    "target_field": "status",
+                    "transform": "map_enum",
+                    "transform_args": {"map": {"closedwon": "confirmed", "closedlost": "cancelled"}, "default": "draft"},
+                },
+                {"source_field": "properties.amount", "target_field": "total_amount", "transform": "to_number"},
+                {"source_field": "properties.deal_currency_code", "target_field": "currency", "default_value": "USD"},
+                {"source_field": "properties.closedate", "target_field": "extensions.close_date", "transform": "iso_datetime"},
+            ],
+        },
+    )
+    assert hs_map.status_code == 201, hs_map.text
+    hs_dry = client.post(
+        f"/api/v1/mappings/{hs_map.json()['id']}/test",
+        headers=headers,
+        json={
+            "sample_payload": {
+                "id": "998877",
+                "properties": {
+                    "dealname": "Enterprise Rollout",
+                    "dealstage": "closedwon",
+                    "amount": "4500.50",
+                    "deal_currency_code": "USD",
+                    "closedate": "2026-12-01T15:30:00Z",
+                },
+            }
+        },
+    )
+    assert hs_dry.status_code == 200
+    hs_out = hs_dry.json()
+    assert hs_out["valid"] is True, hs_out
+    assert hs_out["canonical_output"]["order_number"] == "998877"
+    assert hs_out["canonical_output"]["status"] == "confirmed"
+    assert hs_out["canonical_output"]["total_amount"] == 4500.5
+    assert hs_out["canonical_output"]["extensions"]["close_date"] == "2026-12-01T15:30:00+00:00"
+
+    # 2. Odoo 18 stock.quant [id, name] tuple extraction + stock.picking datetime + res.partner false_to_null
+    odoo_inv_map = client.post(
+        "/api/v1/mappings",
+        headers=headers,
+        json={
+            "connection_id": conn_id,
+            "external_resource": "inventory",
+            "canonical_entity_type": "inventory_balance",
+            "rules": [
+                {"source_field": "product_id[1]", "target_field": "product_ext_id", "transform": "trim"},
+                {"source_field": "location_id[1]", "target_field": "location_code", "transform": "trim"},
+                {"source_field": "quantity", "target_field": "on_hand_qty", "transform": "to_number"},
+                {"source_field": "reserved_quantity", "target_field": "reserved_qty", "transform": "to_number"},
+                {"source_field": "available_quantity", "target_field": "available_qty", "transform": "to_number"},
+            ],
+        },
+    )
+    assert odoo_inv_map.status_code == 201, odoo_inv_map.text
+    odoo_inv_dry = client.post(
+        f"/api/v1/mappings/{odoo_inv_map.json()['id']}/test",
+        headers=headers,
+        json={
+            "sample_payload": {
+                "id": 1,
+                "product_id": [30, "[FURN_0789] Individual Workplace"],
+                "location_id": [8, "WH/Stock"],
+                "quantity": 16.0,
+                "reserved_quantity": 2.0,
+                "available_quantity": 14.0,
+            }
+        },
+    )
+    assert odoo_inv_dry.json()["valid"] is True
+    assert odoo_inv_dry.json()["canonical_output"] == {
+        "product_ext_id": "[FURN_0789] Individual Workplace",
+        "location_code": "WH/Stock",
+        "on_hand_qty": 16.0,
+        "reserved_qty": 2.0,
+        "available_qty": 14.0,
+    }
+
+    odoo_vendor_map = client.post(
+        "/api/v1/mappings",
+        headers=headers,
+        json={
+            "connection_id": conn_id,
+            "external_resource": "vendors",
+            "canonical_entity_type": "vendor",
+            "rules": [
+                {"source_field": "id", "target_field": "vendor_code", "transform": "to_string"},
+                {"source_field": "name", "target_field": "name", "transform": "trim"},
+                {"source_field": "email", "target_field": "contact_email", "transform": "false_to_null"},
+            ],
+        },
+    )
+    assert odoo_vendor_map.status_code == 201
+    odoo_v_dry = client.post(
+        f"/api/v1/mappings/{odoo_vendor_map.json()['id']}/test",
+        headers=headers,
+        json={"sample_payload": {"id": 50, "name": "Odoo In Private Limited", "email": False}},
+    )
+    assert odoo_v_dry.json()["valid"] is True
+    assert odoo_v_dry.json()["canonical_output"]["contact_email"] is None
+
+    odoo_gr_map = client.post(
+        "/api/v1/mappings",
+        headers=headers,
+        json={
+            "connection_id": conn_id,
+            "external_resource": "goods_receipts",
+            "canonical_entity_type": "goods_receipt",
+            "rules": [
+                {"source_field": "name", "target_field": "receipt_number", "transform": "trim"},
+                {"source_field": "state", "target_field": "status", "transform": "trim"},
+                {"source_field": "date_done", "target_field": "received_at", "transform": "iso_datetime"},
+            ],
+        },
+    )
+    assert odoo_gr_map.status_code == 201, odoo_gr_map.text
+    odoo_gr_dry = client.post(
+        f"/api/v1/mappings/{odoo_gr_map.json()['id']}/test",
+        headers=headers,
+        json={"sample_payload": {"name": "WH/IN/00002", "state": "done", "date_done": "2026-11-28 10:02:54"}},
+    )
+    assert odoo_gr_dry.json()["valid"] is True
+    assert odoo_gr_dry.json()["canonical_output"]["received_at"] == "2026-11-28T10:02:54+00:00"
+
+    # 3. ERPNext Purchase Order & Odoo Inventory Location canonical schemas
+    erp_po_map = client.post(
+        "/api/v1/mappings",
+        headers=headers,
+        json={
+            "connection_id": conn_id,
+            "external_resource": "purchase_orders",
+            "canonical_entity_type": "purchase_order_reference",
+            "rules": [
+                {"source_field": "name", "target_field": "po_number", "transform": "trim"},
+                {"source_field": "name", "target_field": "external_po_id", "transform": "trim"},
+                {
+                    "source_field": "status",
+                    "target_field": "status",
+                    "transform": "map_enum",
+                    "transform_args": {"map": {"To Receive and Bill": "submitted", "Completed": "received"}, "default": "draft"},
+                },
+            ],
+        },
+    )
+    assert erp_po_map.status_code == 201, erp_po_map.text
+    erp_po_dry = client.post(
+        f"/api/v1/mappings/{erp_po_map.json()['id']}/test",
+        headers=headers,
+        json={"sample_payload": {"name": "PUR-ORD-2026-00001", "status": "To Receive and Bill"}},
+    )
+    assert erp_po_dry.json()["valid"] is True
+    assert erp_po_dry.json()["canonical_output"] == {
+        "po_number": "PUR-ORD-2026-00001",
+        "external_po_id": "PUR-ORD-2026-00001",
+        "status": "submitted",
+    }

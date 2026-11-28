@@ -57,4 +57,16 @@ Modular monolith with strict module boundaries:
    # Frontend
    cd frontend && npm run dev
    ```
-4. See [IMPLEMENTATION_REPORT.md](./IMPLEMENTATION_REPORT.md) for verified test evidence, security controls, and remaining production-hardening work.
+4. See [docs/IMPLEMENTATION_REPORT.md](./docs/IMPLEMENTATION_REPORT.md) for verified test evidence, security controls, and remaining production-hardening work.
+
+## Provider Adapters (Stage 3A / 3B / 3C)
+
+RCH uses a unified `ProviderAdapter` contract ([`adapters.py`](./backend/app/modules/integration_engine/adapters.py)) with tenant-scoped Fernet-encrypted `ConnectionCredential` storage, SSRF protection, rate limiting, and audit logging:
+
+- **HubSpot CRM (`hubspot-crm`, Stage 3A, read-only):** Service Key (`Authorization: Bearer`) for `contacts`, `companies`, `deals`, `products`, `line_items`, cursor pagination, v4 associations, and `/crm/v3/properties/*` discovery.
+- **ERPNext VMS (`erpnext-vms`, Stage 3B, read-only):** Frappe token auth (`Authorization: token <api_key>:<api_secret>`) for `Supplier`, `Item`, `Purchase Order`, and `Purchase Receipt` with `limit_start` / `limit_page_length` offset pagination.
+- **Odoo 18 Community IMS (`odoo-ims`, Stage 3C, read-only):** JSON-RPC (`/jsonrpc`, `common.login` + `object.execute_kw`) using `database`, `hosting_type`, `username`, and `api_key`.
+  - **Supported models & operations:** `product.product` (`list_products`, `get_product`), `stock.quant` (`list_inventory`, `get_inventory`, filtered to internal locations with `available_quantity`), `stock.location` (`list_locations`), `res.partner` (`list_vendors`, `get_vendor`, `supplier_rank > 0`), `purchase.order` (`list_purchase_orders`, `get_purchase_order`), and `stock.picking` (`list_goods_receipts`, `get_goods_receipt`, incoming).
+  - **Required permissions:** `stock.group_stock_user`, `purchase.group_purchase_user`, and read ACLs on the six models above.
+  - **Known limitations:** Read-only in Stage 3C (write/reservation/receipt validation disabled); Odoo Online *One App Free* and *Standard* plans block external API access (*Custom*, *Odoo.sh*, or self-hosted required); localhost testing requires `RCH_ALLOW_LOOPBACK_TEST_PROVIDER=true` and `localhost` in `RCH_ALLOWED_TEST_HOSTS`.
+  - **Local Odoo 18 testing:** Start the isolated `odoo:18.0` + `postgres:15` stack in `~/odoo-community-test`, set `ODOO_USERNAME` and `ODOO_API_KEY` in root `.env.local`, and run `cd backend && .venv/bin/pytest -v tests/test_odoo_integration.py`.

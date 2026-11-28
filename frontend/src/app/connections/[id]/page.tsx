@@ -6,24 +6,48 @@ import Link from "next/link";
 import {
   ConnectionItem,
   CredentialSummaryItem,
+  DiscoveredCapabilityItem,
   ExecuteRequestResponse,
   HealthCheckResult,
   IntegrationDefinitionItem,
   RchApiError,
   apiRequest,
 } from "@/lib/api";
+import {
+  AlertBanner,
+  Button,
+  CollapsiblePanel,
+  ConfirmDialog,
+  EmptyState,
+  LoadingState,
+  PageHeader,
+  SectionCard,
+  StatusBadge,
+  TableWrap,
+  statusTone,
+} from "@/components/ui";
 
 export default function ConnectionConfigurationPage() {
   const params = useParams();
   const connectionId = String(params.id);
 
   const [connection, setConnection] = useState<ConnectionItem | null>(null);
-  const [definitions, setDefinitions] = useState<IntegrationDefinitionItem[]>([]);
+  const [definitions, setDefinitions] = useState<IntegrationDefinitionItem[]>(
+    []
+  );
   const [credentials, setCredentials] = useState<CredentialSummaryItem[]>([]);
-  const [healthResult, setHealthResult] = useState<HealthCheckResult | null>(null);
+  const [capabilities, setCapabilities] = useState<DiscoveredCapabilityItem[]>(
+    []
+  );
+  const [healthResult, setHealthResult] = useState<HealthCheckResult | null>(
+    null
+  );
+  const [loading, setLoading] = useState(true);
 
-  // Credential inputs (never hydrated from server!)
+  // Credential inputs (never hydrated from server)
   const [apiKeyInput, setApiKeyInput] = useState("");
+  const [apiSecretInput, setApiSecretInput] = useState("");
+  const [usernameInput, setUsernameInput] = useState("");
   const [apiKeyHeader, setApiKeyHeader] = useState("X-API-Key");
   const [bearerInput, setBearerInput] = useState("");
   const [basicUser, setBasicUser] = useState("");
@@ -36,15 +60,31 @@ export default function ConnectionConfigurationPage() {
   const [defJson, setDefJson] = useState("");
   const [openapiSpec, setOpenapiSpec] = useState("");
   const [execResource, setExecResource] = useState("");
+  const [execRecordId, setExecRecordId] = useState("");
+  const [execLimit, setExecLimit] = useState("1");
   const [execPaginate, setExecPaginate] = useState(false);
-  const [execResult, setExecResult] = useState<ExecuteRequestResponse | null>(null);
+  const [execResult, setExecResult] = useState<ExecuteRequestResponse | null>(
+    null
+  );
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  const [savingCred, setSavingCred] = useState(false);
+  const [checkingHealth, setCheckingHealth] = useState(false);
+  const [refreshingToken, setRefreshingToken] = useState(false);
+  const [revokingCred, setRevokingCred] = useState(false);
+  const [confirmRevoke, setConfirmRevoke] = useState(false);
+  const [savingDef, setSavingDef] = useState(false);
+  const [generatingDef, setGeneratingDef] = useState(false);
+  const [importingOpenApi, setImportingOpenApi] = useState(false);
+  const [activatingDefId, setActivatingDefId] = useState<string | null>(null);
+  const [executingOp, setExecutingOp] = useState(false);
+
   async function loadAll() {
+    setLoading(true);
     setError(null);
     try {
-      const [cData, dData, credData] = await Promise.all([
+      const [cData, dData, credData, capData] = await Promise.all([
         apiRequest<ConnectionItem>(`/api/v1/connections/${connectionId}`),
         apiRequest<IntegrationDefinitionItem[]>(
           `/api/v1/connections/${connectionId}/definitions`
@@ -52,10 +92,14 @@ export default function ConnectionConfigurationPage() {
         apiRequest<CredentialSummaryItem[]>(
           `/api/v1/connections/${connectionId}/credentials`
         ),
+        apiRequest<DiscoveredCapabilityItem[]>(
+          `/api/v1/connections/${connectionId}/capabilities`
+        ).catch(() => []),
       ]);
       setConnection(cData);
       setDefinitions(dData);
       setCredentials(credData);
+      setCapabilities(capData);
       if (!defJson) {
         setDefJson(
           JSON.stringify(
@@ -111,6 +155,8 @@ export default function ConnectionConfigurationPage() {
           ? `${err.message} (corr: ${err.correlationId || "n/a"})`
           : "Failed to load connection configuration."
       );
+    } finally {
+      setLoading(false);
     }
   }
 
@@ -132,6 +178,12 @@ export default function ConnectionConfigurationPage() {
     if (connection.auth_method === "api_key") {
       body.api_key = apiKeyInput;
       body.api_key_header = apiKeyHeader;
+      if (usernameInput.trim()) {
+        body.username = usernameInput.trim();
+      }
+      if (apiSecretInput.trim()) {
+        body.api_secret = apiSecretInput.trim();
+      }
     } else if (connection.auth_method === "bearer_token") {
       body.bearer_token = bearerInput;
     } else if (connection.auth_method === "basic") {
@@ -142,16 +194,21 @@ export default function ConnectionConfigurationPage() {
       body.client_secret = clientSecret;
       body.token_url = tokenUrl;
     }
+    setSavingCred(true);
     try {
       const saved = await apiRequest<CredentialSummaryItem>(
         `/api/v1/connections/${connectionId}/credentials`,
         { method: "POST", body }
       );
       setApiKeyInput("");
+      setApiSecretInput("");
+      setUsernameInput("");
       setBearerInput("");
       setBasicPass("");
       setClientSecret("");
-      setNotice(`Stored encrypted credential v${saved.version} (${saved.encryption_key_version}).`);
+      setNotice(
+        `Stored encrypted credential v${saved.version} (${saved.encryption_key_version}).`
+      );
       await loadAll();
     } catch (err) {
       setError(
@@ -159,42 +216,54 @@ export default function ConnectionConfigurationPage() {
           ? `${err.message}${err.remediation ? ` — ${err.remediation}` : ""}`
           : "Failed to store credentials."
       );
+    } finally {
+      setSavingCred(false);
     }
   }
 
   async function handleRefreshToken() {
     setError(null);
     setNotice(null);
+    setRefreshingToken(true);
     try {
       const res = await apiRequest<CredentialSummaryItem>(
         `/api/v1/connections/${connectionId}/credentials/refresh`,
         { method: "POST" }
       );
-      setNotice(`Refreshed OAuth token -> credential v${res.version}.`);
+      setNotice(`Refreshed OAuth token to credential v${res.version}.`);
       await loadAll();
     } catch (err) {
       setError(err instanceof RchApiError ? err.message : "Refresh failed.");
+    } finally {
+      setRefreshingToken(false);
     }
   }
 
   async function handleRevokeCredential() {
     setError(null);
     setNotice(null);
+    setRevokingCred(true);
     try {
       const res = await apiRequest<CredentialSummaryItem>(
         `/api/v1/connections/${connectionId}/credentials/revoke`,
         { method: "POST" }
       );
-      setNotice(`Revoked credential v${res.version}. Reconnect with new credentials to resume.`);
+      setConfirmRevoke(false);
+      setNotice(
+        `Revoked credential v${res.version}. Store new credentials to reconnect.`
+      );
       await loadAll();
     } catch (err) {
       setError(err instanceof RchApiError ? err.message : "Revocation failed.");
+    } finally {
+      setRevokingCred(false);
     }
   }
 
   async function handleHealthCheck() {
     setError(null);
     setHealthResult(null);
+    setCheckingHealth(true);
     try {
       const res = await apiRequest<HealthCheckResult>(
         `/api/v1/connections/${connectionId}/health-check`,
@@ -203,7 +272,11 @@ export default function ConnectionConfigurationPage() {
       setHealthResult(res);
       await loadAll();
     } catch (err) {
-      setError(err instanceof RchApiError ? err.message : "Health check failed.");
+      setError(
+        err instanceof RchApiError ? err.message : "Health check failed."
+      );
+    } finally {
+      setCheckingHealth(false);
     }
   }
 
@@ -218,6 +291,7 @@ export default function ConnectionConfigurationPage() {
       setError("Integration definition JSON is invalid.");
       return;
     }
+    setSavingDef(true);
     try {
       const created = await apiRequest<IntegrationDefinitionItem>(
         `/api/v1/connections/${connectionId}/definitions`,
@@ -233,6 +307,8 @@ export default function ConnectionConfigurationPage() {
           ? `${err.message}${err.remediation ? ` — ${err.remediation}` : ""}`
           : "Failed to save integration definition."
       );
+    } finally {
+      setSavingDef(false);
     }
   }
 
@@ -240,6 +316,7 @@ export default function ConnectionConfigurationPage() {
     e.preventDefault();
     setError(null);
     setNotice(null);
+    setImportingOpenApi(true);
     try {
       const created = await apiRequest<IntegrationDefinitionItem>(
         `/api/v1/connections/${connectionId}/definitions/import-openapi`,
@@ -256,12 +333,15 @@ export default function ConnectionConfigurationPage() {
           ? `${err.message}${err.remediation ? ` — ${err.remediation}` : ""}`
           : "OpenAPI import failed."
       );
+    } finally {
+      setImportingOpenApi(false);
     }
   }
 
   async function handleActivate(definitionId: string) {
     setError(null);
     setNotice(null);
+    setActivatingDefId(definitionId);
     try {
       const act = await apiRequest<IntegrationDefinitionItem>(
         `/api/v1/connections/${connectionId}/definitions/${definitionId}/activate`,
@@ -275,6 +355,32 @@ export default function ConnectionConfigurationPage() {
           ? err.message
           : "Failed to activate integration definition."
       );
+    } finally {
+      setActivatingDefId(null);
+    }
+  }
+
+  async function handleGenerateDefaultDefinition() {
+    setError(null);
+    setNotice(null);
+    setGeneratingDef(true);
+    try {
+      const act = await apiRequest<IntegrationDefinitionItem>(
+        `/api/v1/connections/${connectionId}/definitions/from-adapter`,
+        { method: "POST" }
+      );
+      setNotice(
+        `Generated and activated definition v${act.version} (${act.resources.length} operations).`
+      );
+      await loadAll();
+    } catch (err) {
+      setError(
+        err instanceof RchApiError
+          ? `${err.message}${err.remediation ? ` — ${err.remediation}` : ""}`
+          : "Failed to generate default definition."
+      );
+    } finally {
+      setGeneratingDef(false);
     }
   }
 
@@ -282,12 +388,27 @@ export default function ConnectionConfigurationPage() {
     e.preventDefault();
     setError(null);
     setExecResult(null);
+    setExecutingOp(true);
     try {
+      const pathParams: Record<string, string> = {};
+      if (execRecordId.trim()) {
+        pathParams.record_id = execRecordId.trim();
+        pathParams.ext_id = execRecordId.trim();
+      }
+      const queryParams: Record<string, string> = {};
+      if (execLimit.trim()) {
+        queryParams.limit = execLimit.trim();
+      }
       const res = await apiRequest<ExecuteRequestResponse>(
         `/api/v1/connections/${connectionId}/execute`,
         {
           method: "POST",
-          body: { resource_name: execResource, paginate: execPaginate },
+          body: {
+            resource_name: execResource,
+            path_params: pathParams,
+            query_params: queryParams,
+            paginate: execPaginate,
+          },
         }
       );
       setExecResult(res);
@@ -297,405 +418,724 @@ export default function ConnectionConfigurationPage() {
           ? `[${err.category}] ${err.message}${err.remediation ? ` — ${err.remediation}` : ""}`
           : "Outbound execution failed."
       );
+    } finally {
+      setExecutingOp(false);
     }
   }
 
   const activeDef = definitions.find((d) => d.status === "active");
+  const hasActiveCredential = credentials.some((cr) => cr.status === "active");
 
   return (
     <div>
-      <div style={{ marginBottom: 12 }}>
-        <Link href="/connections" className="btn btn-secondary">
-          Back to Connections
-        </Link>
-      </div>
-      <h1 style={{ marginTop: 0 }}>
-        Connection configuration{connection ? `: ${connection.name}` : ""}
-      </h1>
-      {connection && (
-        <div className="card">
-          <div className="grid grid-3">
-            <div>
-              <div className="label">Base URL</div>
-              <div className="mono">{connection.base_url}</div>
-            </div>
-            <div>
-              <div className="label">Auth Method</div>
-              <div className="mono">{connection.auth_method}</div>
-            </div>
-            <div>
-              <div className="label">Status & Health</div>
-              <span className="badge">{connection.status}</span>{" "}
-              <span
-                className={`badge ${
-                  connection.health_status === "healthy"
-                    ? "badge-ok"
-                    : connection.health_status === "unhealthy"
-                      ? "badge-danger"
-                      : ""
-                }`}
-              >
-                {connection.health_status}
-              </span>
-              {connection.is_test_provider && (
-                <span className="badge badge-warn" style={{ marginLeft: 6 }}>
-                  TEST PROVIDER
-                </span>
+      <PageHeader
+        breadcrumb={
+          <Link href="/connections" className="btn btn-secondary btn-sm">
+            &larr; Back to Connections
+          </Link>
+        }
+        title={
+          connection ? connection.name : "Connection configuration"
+        }
+        subtitle="Manage encrypted credentials, health verification, versioned integration definitions, and live test execution."
+        actions={
+          connection && (
+            <>
+              <Button loading={checkingHealth} onClick={handleHealthCheck}>
+                Run Health Check
+              </Button>
+              {(connection.auth_method === "oauth2_auth_code_pkce" ||
+                connection.auth_method === "oauth2_client_credentials") && (
+                <Button
+                  variant="secondary"
+                  loading={refreshingToken}
+                  onClick={handleRefreshToken}
+                >
+                  Refresh OAuth Token
+                </Button>
               )}
-            </div>
-          </div>
-          <div style={{ marginTop: 12, display: "flex", gap: 8, flexWrap: "wrap" }}>
-            <button className="btn" onClick={handleHealthCheck}>
-              Run Health Check
-            </button>
-            {(connection.auth_method === "oauth2_auth_code_pkce" ||
-              connection.auth_method === "oauth2_client_credentials") && (
-              <button className="btn btn-secondary" onClick={handleRefreshToken}>
-                Refresh OAuth Token
-              </button>
-            )}
-            <button className="btn btn-danger" onClick={handleRevokeCredential}>
-              Revoke Active Credentials
-            </button>
-          </div>
-          {healthResult && (
-            <div style={{ marginTop: 10 }} className="mono">
-              Health check ({new Date(healthResult.checked_at).toLocaleTimeString()}):{" "}
-              {healthResult.healthy ? "HEALTHY" : "UNHEALTHY"} — {healthResult.message}
-            </div>
-          )}
-        </div>
-      )}
+              <Button
+                variant="danger"
+                disabled={!hasActiveCredential}
+                onClick={() => setConfirmRevoke(true)}
+              >
+                Revoke Active Credentials
+              </Button>
+            </>
+          )
+        }
+      />
 
-      {error && <div className="error-box">{error}</div>}
+      {error && (
+        <AlertBanner
+          tone="error"
+          title="Operation error"
+          message={error}
+          onDismiss={() => setError(null)}
+        />
+      )}
       {notice && (
-        <div className="card" style={{ borderColor: "var(--ok)" }}>
-          {notice}
-        </div>
+        <AlertBanner
+          tone="success"
+          message={notice}
+          onDismiss={() => setNotice(null)}
+        />
       )}
 
-      {connection && (
-        <div className="grid grid-2">
-          <div className="card">
-            <h2 style={{ marginTop: 0, fontSize: 16 }}>
-              Encrypted Credentials ({credentials.length} versions)
-            </h2>
-            {credentials.length === 0 ? (
-              <div style={{ color: "var(--muted)" }}>
-                No encrypted credentials stored yet.
-              </div>
-            ) : (
-              <table className="table">
-                <thead>
-                  <tr>
-                    <th>Version</th>
-                    <th>Status</th>
-                    <th>Key Ver</th>
-                    <th>Expires</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {credentials.map((cr) => (
-                    <tr key={cr.id}>
-                      <td className="mono">v{cr.version}</td>
-                      <td>
-                        <span
-                          className={`badge ${
-                            cr.status === "active"
-                              ? "badge-ok"
-                              : cr.status === "revoked"
-                                ? "badge-danger"
-                                : "badge-warn"
-                          }`}
-                        >
-                          {cr.status}
-                        </span>
-                      </td>
-                      <td className="mono">{cr.encryption_key_version}</td>
-                      <td className="mono">
-                        {cr.token_expires_at
-                          ? new Date(cr.token_expires_at).toLocaleString()
-                          : "non-expiring"}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </div>
+      {healthResult && (
+        <AlertBanner
+          tone={healthResult.healthy ? "success" : "error"}
+          title={`Health check (${new Date(healthResult.checked_at).toLocaleTimeString()}): ${
+            healthResult.healthy
+              ? "Connected"
+              : healthResult.error_category === "authentication_error"
+                ? "Authentication Failure"
+                : healthResult.error_category === "authorization_error"
+                  ? "Permission / Scope Failure"
+                  : healthResult.error_category === "rate_limited"
+                    ? "Rate Limited"
+                    : "Provider Unavailable"
+          }`}
+          message={`${healthResult.message}${
+            healthResult.http_status ? ` (HTTP ${healthResult.http_status})` : ""
+          }`}
+          onDismiss={() => setHealthResult(null)}
+        />
+      )}
 
-          <div className="card">
-            <h2 style={{ marginTop: 0, fontSize: 16 }}>
-              Store / Rotate Credentials ({connection.auth_method})
-            </h2>
-            {connection.auth_method === "oauth2_auth_code_pkce" ? (
-              <div style={{ color: "var(--muted)", fontSize: 13 }}>
-                Use <code>POST /api/v1/connections/{connection.id}/oauth/authorize</code> and{" "}
-                <code>/oauth/callback</code> with your provider&apos;s verified OAuth endpoints.
+      {loading && !connection ? (
+        <LoadingState label="Loading connection configuration..." />
+      ) : (
+        connection && (
+          <>
+            <SectionCard title="Connection Summary">
+              <div className="grid grid-3">
+                <div>
+                  <div className="label">Base URL</div>
+                  <div
+                    className="mono cell-wrap"
+                    style={{ marginTop: 4, color: "var(--text-primary)" }}
+                  >
+                    {connection.base_url}
+                  </div>
+                </div>
+                <div>
+                  <div className="label">Authentication Method</div>
+                  <div
+                    className="mono"
+                    style={{ marginTop: 4, color: "var(--text-primary)" }}
+                  >
+                    {connection.auth_method}
+                  </div>
+                </div>
+                <div>
+                  <div className="label">Status &amp; Health</div>
+                  <div className="row" style={{ marginTop: 6 }}>
+                    <StatusBadge tone={statusTone(connection.status)} dot>
+                      {connection.status}
+                    </StatusBadge>
+                    <StatusBadge
+                      tone={statusTone(connection.health_status)}
+                      dot
+                    >
+                      {connection.health_status}
+                    </StatusBadge>
+                    {connection.is_test_provider && (
+                      <StatusBadge tone="warn">
+                        TEST PROVIDER (NON-PRODUCTION)
+                      </StatusBadge>
+                    )}
+                  </div>
+                  {connection.last_health_check_at && (
+                    <div className="cell-muted mono" style={{ marginTop: 6 }}>
+                      Last tested:{" "}
+                      {new Date(connection.last_health_check_at).toLocaleString()}
+                    </div>
+                  )}
+                  {connection.last_error_message && (
+                    <div
+                      className="cell-muted"
+                      style={{ marginTop: 4, color: "var(--danger)" }}
+                    >
+                      Last error: {connection.last_error_message}
+                    </div>
+                  )}
+                </div>
               </div>
-            ) : (
-              <form onSubmit={handleStoreCredential} style={{ display: "grid", gap: 10 }}>
-                {connection.auth_method === "api_key" && (
-                  <>
-                    <div>
-                      <label className="label">Header Name</label>
-                      <input
-                        className="input mono"
-                        value={apiKeyHeader}
-                        onChange={(e) => setApiKeyHeader(e.target.value)}
-                      />
-                    </div>
-                    <div>
-                      <label className="label">API Key (encrypted at rest)</label>
-                      <input
-                        className="input mono"
-                        type="password"
-                        required
-                        value={apiKeyInput}
-                        onChange={(e) => setApiKeyInput(e.target.value)}
-                      />
-                    </div>
-                  </>
-                )}
-                {connection.auth_method === "bearer_token" && (
+            </SectionCard>
+
+            <div className="grid grid-2" style={{ marginBottom: 20 }}>
+              <section className="card" style={{ marginBottom: 0 }}>
+                <div className="card-header">
                   <div>
-                    <label className="label">Bearer Token</label>
-                    <input
-                      className="input mono"
-                      type="password"
-                      required
-                      value={bearerInput}
-                      onChange={(e) => setBearerInput(e.target.value)}
-                    />
+                    <h2 className="section-title">
+                      Encrypted Credentials
+                      <span className="count-pill">{credentials.length}</span>
+                    </h2>
+                    <p className="section-subtitle">
+                      Secrets are encrypted at rest and never returned to the
+                      browser.
+                    </p>
+                  </div>
+                </div>
+                {credentials.length === 0 ? (
+                  <EmptyState
+                    title="No credentials stored"
+                    description="Store an encrypted credential on the right to authenticate outbound requests and health checks."
+                  />
+                ) : (
+                  <TableWrap>
+                    <table className="table">
+                      <thead>
+                        <tr>
+                          <th>Version</th>
+                          <th>Status</th>
+                          <th>Key Ver</th>
+                          <th>Expires</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {credentials.map((cr) => (
+                          <tr key={cr.id}>
+                            <td className="mono cell-primary">v{cr.version}</td>
+                            <td>
+                              <StatusBadge tone={statusTone(cr.status)} dot>
+                                {cr.status}
+                              </StatusBadge>
+                            </td>
+                            <td className="mono">{cr.encryption_key_version}</td>
+                            <td className="mono cell-muted">
+                              {cr.token_expires_at
+                                ? new Date(cr.token_expires_at).toLocaleString()
+                                : "non-expiring"}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </TableWrap>
+                )}
+              </section>
+
+              <section className="card" style={{ marginBottom: 0 }}>
+                <div className="card-header">
+                  <div>
+                    <h2 className="section-title">Store / Rotate Credentials</h2>
+                    <p className="section-subtitle">
+                      Configured auth method:{" "}
+                      <span className="mono">{connection.auth_method}</span>
+                    </p>
+                  </div>
+                </div>
+
+                {connection.auth_method === "oauth2_auth_code_pkce" ? (
+                  <AlertBanner
+                    tone="info"
+                    title="OAuth 2.0 Authorization Code + PKCE"
+                    message={`Initiate authorization via POST /api/v1/connections/${connection.id}/oauth/authorize and complete /oauth/callback using your provider's verified OAuth endpoints.`}
+                  />
+                ) : (
+                  <form onSubmit={handleStoreCredential} className="stack">
+                    {connection.auth_method === "api_key" && (
+                      <>
+                        <div className="field">
+                          <label className="label" htmlFor="cred-header">
+                            Header Name
+                          </label>
+                          <input
+                            id="cred-header"
+                            className="input mono"
+                            value={apiKeyHeader}
+                            onChange={(e) => setApiKeyHeader(e.target.value)}
+                          />
+                        </div>
+                        <div className="field">
+                          <label className="label" htmlFor="cred-username">
+                            Username / Login (Odoo / dual-field providers)
+                          </label>
+                          <input
+                            id="cred-username"
+                            className="input mono"
+                            autoComplete="username"
+                            placeholder="Optional unless provider requires login + API key (e.g. Odoo)"
+                            value={usernameInput}
+                            onChange={(e) => setUsernameInput(e.target.value)}
+                          />
+                        </div>
+                        <div className="field">
+                          <label className="label" htmlFor="cred-apikey">
+                            API Key
+                          </label>
+                          <input
+                            id="cred-apikey"
+                            className="input mono"
+                            type="password"
+                            required
+                            autoComplete="new-password"
+                            placeholder="Enter secret API key"
+                            value={apiKeyInput}
+                            onChange={(e) => setApiKeyInput(e.target.value)}
+                          />
+                          <span className="field-hint">
+                            Encrypted before storage; previous active version is
+                            rotated automatically.
+                          </span>
+                        </div>
+                        <div className="field">
+                          <label className="label" htmlFor="cred-apisecret">
+                            API Secret (ERPNext / dual-key providers)
+                          </label>
+                          <input
+                            id="cred-apisecret"
+                            className="input mono"
+                            type="password"
+                            autoComplete="new-password"
+                            placeholder="Optional unless provider requires API Key + Secret (e.g. ERPNext)"
+                            value={apiSecretInput}
+                            onChange={(e) => setApiSecretInput(e.target.value)}
+                          />
+                          <span className="field-hint">
+                            Stored encrypted at rest and never displayed again
+                            after submission.
+                          </span>
+                        </div>
+                      </>
+                    )}
+                    {connection.auth_method === "bearer_token" && (
+                      <div className="field">
+                        <label className="label" htmlFor="cred-bearer">
+                          Service Key / Bearer Token
+                        </label>
+                        <input
+                          id="cred-bearer"
+                          className="input mono"
+                          type="password"
+                          required
+                          autoComplete="new-password"
+                          placeholder="Enter Service Key or Bearer token"
+                          value={bearerInput}
+                          onChange={(e) => setBearerInput(e.target.value)}
+                        />
+                        <span className="field-hint">
+                          Encrypted at rest before storage; never displayed
+                          again after submission.
+                        </span>
+                      </div>
+                    )}
+                    {connection.auth_method === "basic" && (
+                      <>
+                        <div className="field">
+                          <label className="label" htmlFor="cred-user">
+                            Username
+                          </label>
+                          <input
+                            id="cred-user"
+                            className="input"
+                            required
+                            value={basicUser}
+                            onChange={(e) => setBasicUser(e.target.value)}
+                          />
+                        </div>
+                        <div className="field">
+                          <label className="label" htmlFor="cred-pass">
+                            Password
+                          </label>
+                          <input
+                            id="cred-pass"
+                            className="input"
+                            type="password"
+                            required
+                            autoComplete="new-password"
+                            value={basicPass}
+                            onChange={(e) => setBasicPass(e.target.value)}
+                          />
+                        </div>
+                      </>
+                    )}
+                    {connection.auth_method === "oauth2_client_credentials" && (
+                      <>
+                        <div className="field">
+                          <label className="label" htmlFor="cred-token-url">
+                            Provider Token URL
+                          </label>
+                          <input
+                            id="cred-token-url"
+                            className="input mono"
+                            required
+                            value={tokenUrl}
+                            onChange={(e) => setTokenUrl(e.target.value)}
+                          />
+                        </div>
+                        <div className="field">
+                          <label className="label" htmlFor="cred-client-id">
+                            Client ID
+                          </label>
+                          <input
+                            id="cred-client-id"
+                            className="input mono"
+                            required
+                            value={clientId}
+                            onChange={(e) => setClientId(e.target.value)}
+                          />
+                        </div>
+                        <div className="field">
+                          <label className="label" htmlFor="cred-client-secret">
+                            Client Secret
+                          </label>
+                          <input
+                            id="cred-client-secret"
+                            className="input mono"
+                            type="password"
+                            required
+                            autoComplete="new-password"
+                            value={clientSecret}
+                            onChange={(e) => setClientSecret(e.target.value)}
+                          />
+                        </div>
+                        <div className="field">
+                          <label className="label" htmlFor="cred-scopes">
+                            Minimum Scopes (comma-separated)
+                          </label>
+                          <input
+                            id="cred-scopes"
+                            className="input mono"
+                            value={scopesInput}
+                            onChange={(e) => setScopesInput(e.target.value)}
+                          />
+                        </div>
+                      </>
+                    )}
+                    <div className="form-footer">
+                      <Button type="submit" loading={savingCred}>
+                        Encrypt &amp; Save Credentials
+                      </Button>
+                    </div>
+                  </form>
+                )}
+              </section>
+            </div>
+
+            <SectionCard
+              title="Integration Definitions"
+              count={definitions.length}
+              subtitle="Versioned declarative endpoint, pagination, timeout, and rate-limit rules for outbound calls."
+              actions={
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  loading={generatingDef}
+                  onClick={handleGenerateDefaultDefinition}
+                >
+                  Generate &amp; Activate Adapter Definition
+                </Button>
+              }
+            >
+              {definitions.length === 0 ? (
+                <EmptyState
+                  title="No integration definitions configured"
+                  description="Expand New Integration Definition or Import OpenAPI 3.x below to define and activate endpoint operations."
+                />
+              ) : (
+                <TableWrap>
+                  <table className="table">
+                    <thead>
+                      <tr>
+                        <th>Version</th>
+                        <th>Status</th>
+                        <th>Validation</th>
+                        <th>Operations</th>
+                        <th>Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {definitions.map((d) => (
+                        <tr key={d.id}>
+                          <td className="mono cell-primary">v{d.version}</td>
+                          <td>
+                            <StatusBadge tone={statusTone(d.status)} dot>
+                              {d.status}
+                            </StatusBadge>
+                          </td>
+                          <td>
+                            {d.is_validated ? (
+                              <StatusBadge tone="ok">validated</StatusBadge>
+                            ) : (
+                              <StatusBadge tone="danger">
+                                invalid ({d.validation_errors.join("; ")})
+                              </StatusBadge>
+                            )}
+                          </td>
+                          <td className="mono cell-wrap">
+                            {d.resources
+                              .map((r) => `${r.method} ${r.name}`)
+                              .join(", ")}
+                          </td>
+                          <td>
+                            {d.status !== "active" && d.is_validated ? (
+                              <Button
+                                size="sm"
+                                loading={activatingDefId === d.id}
+                                onClick={() => handleActivate(d.id)}
+                              >
+                                Activate
+                              </Button>
+                            ) : (
+                              <span className="cell-muted">
+                                {d.status === "active"
+                                  ? "Current active"
+                                  : "Fix validation errors"}
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </TableWrap>
+              )}
+            </SectionCard>
+
+            {activeDef && (
+              <SectionCard
+                title={`Execute Test Operation (Active v${activeDef.version})`}
+                subtitle="Run a live operation through the outbound integration engine with retry, rate-limit, and pagination handling."
+              >
+                <form onSubmit={handleExecute} className="stack">
+                  <div className="grid grid-3" style={{ alignItems: "end" }}>
+                    <div className="field">
+                      <label className="label" htmlFor="exec-resource">
+                        Resource Operation
+                      </label>
+                      <select
+                        id="exec-resource"
+                        className="select mono"
+                        value={execResource}
+                        onChange={(e) => setExecResource(e.target.value)}
+                      >
+                        {activeDef.resources.map((r) => (
+                          <option key={r.name} value={r.name}>
+                            {r.method} {r.name} ({r.path})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="field">
+                      <label className="label" htmlFor="exec-record-id">
+                        Record ID (for get / associations)
+                      </label>
+                      <input
+                        id="exec-record-id"
+                        className="input mono"
+                        placeholder="Optional record_id"
+                        value={execRecordId}
+                        onChange={(e) => setExecRecordId(e.target.value)}
+                      />
+                    </div>
+                    <div className="field">
+                      <label className="label" htmlFor="exec-limit">
+                        Page Limit
+                      </label>
+                      <input
+                        id="exec-limit"
+                        className="input mono"
+                        placeholder="1"
+                        value={execLimit}
+                        onChange={(e) => setExecLimit(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                  <div
+                    className="row"
+                    style={{ justifyContent: "space-between", paddingTop: 4 }}
+                  >
+                    <label className="checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={execPaginate}
+                        onChange={(e) => setExecPaginate(e.target.checked)}
+                      />
+                      Paginate all pages
+                    </label>
+                    <Button type="submit" loading={executingOp}>
+                      Execute via Integration Engine
+                    </Button>
+                  </div>
+                </form>
+                {execResult && (
+                  <div style={{ marginTop: 16 }}>
+                    <div className="row" style={{ marginBottom: 8 }}>
+                      <StatusBadge
+                        tone={
+                          execResult.status_code >= 200 &&
+                          execResult.status_code < 300
+                            ? "ok"
+                            : "warn"
+                        }
+                      >
+                        HTTP {execResult.status_code}
+                      </StatusBadge>
+                      <span className="mono cell-muted">
+                        pages: {execResult.pages_fetched} &middot; corr:{" "}
+                        {execResult.correlation_id}
+                      </span>
+                    </div>
+                    <pre className="code-block mono">
+                      {JSON.stringify(
+                        execResult.items ?? execResult.data,
+                        null,
+                        2
+                      )}
+                    </pre>
                   </div>
                 )}
-                {connection.auth_method === "basic" && (
-                  <>
-                    <div>
-                      <label className="label">Username</label>
-                      <input
-                        className="input"
-                        required
-                        value={basicUser}
-                        onChange={(e) => setBasicUser(e.target.value)}
-                      />
-                    </div>
-                    <div>
-                      <label className="label">Password</label>
-                      <input
-                        className="input"
-                        type="password"
-                        required
-                        value={basicPass}
-                        onChange={(e) => setBasicPass(e.target.value)}
-                      />
-                    </div>
-                  </>
-                )}
-                {connection.auth_method === "oauth2_client_credentials" && (
-                  <>
-                    <div>
-                      <label className="label">Provider Token URL</label>
-                      <input
-                        className="input mono"
-                        required
-                        value={tokenUrl}
-                        onChange={(e) => setTokenUrl(e.target.value)}
-                      />
-                    </div>
-                    <div>
-                      <label className="label">Client ID</label>
-                      <input
-                        className="input mono"
-                        required
-                        value={clientId}
-                        onChange={(e) => setClientId(e.target.value)}
-                      />
-                    </div>
-                    <div>
-                      <label className="label">Client Secret</label>
-                      <input
-                        className="input mono"
-                        type="password"
-                        required
-                        value={clientSecret}
-                        onChange={(e) => setClientSecret(e.target.value)}
-                      />
-                    </div>
-                    <div>
-                      <label className="label">Minimum Scopes (comma-separated)</label>
-                      <input
-                        className="input mono"
-                        value={scopesInput}
-                        onChange={(e) => setScopesInput(e.target.value)}
-                      />
-                    </div>
-                  </>
-                )}
-                <button className="btn" type="submit">
-                  Encrypt & Save Credentials
-                </button>
-              </form>
+              </SectionCard>
             )}
-          </div>
-        </div>
+
+            <SectionCard
+              title="Discovered Resource Capabilities"
+              count={capabilities.length}
+              subtitle="Live or explicit capabilities, supported read operations, and unsupported operations."
+              actions={
+                <Link href="/discovery" className="btn btn-secondary btn-sm">
+                  Open Capability Discovery
+                </Link>
+              }
+            >
+              {capabilities.length === 0 ? (
+                <EmptyState
+                  title="No capabilities discovered yet"
+                  description="Open Capability Discovery to inspect provider properties and supported operations."
+                />
+              ) : (
+                <TableWrap>
+                  <table className="table">
+                    <thead>
+                      <tr>
+                        <th>Resource</th>
+                        <th>Source</th>
+                        <th>Supported Ops</th>
+                        <th>Unsupported Ops</th>
+                        <th>Fields</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {capabilities.map((cap) => (
+                        <tr key={cap.id}>
+                          <td className="mono cell-primary">
+                            {cap.resource_name}
+                          </td>
+                          <td>
+                            <StatusBadge
+                              tone={cap.metadata_available ? "ok" : "warn"}
+                            >
+                              {cap.discovery_source}
+                            </StatusBadge>
+                          </td>
+                          <td>
+                            <div className="row" style={{ gap: 4 }}>
+                              {cap.supported_operations.length > 0 ? (
+                                cap.supported_operations.map((op) => (
+                                  <StatusBadge key={op} tone="ok">
+                                    {op}
+                                  </StatusBadge>
+                                ))
+                              ) : (
+                                <span className="cell-muted">None</span>
+                              )}
+                            </div>
+                          </td>
+                          <td>
+                            <div className="row" style={{ gap: 4 }}>
+                              {cap.unsupported_operations.map((op) => (
+                                <StatusBadge key={op} tone="danger">
+                                  {op}
+                                </StatusBadge>
+                              ))}
+                            </div>
+                          </td>
+                          <td className="mono cell-muted">
+                            {cap.fields.length} fields
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </TableWrap>
+              )}
+            </SectionCard>
+
+            <CollapsiblePanel
+              title="New Integration Definition (JSON)"
+              subtitle="Create and validate a new versioned integration definition payload."
+              badge={<StatusBadge tone="neutral">Advanced JSON</StatusBadge>}
+              defaultOpen={false}
+            >
+              <form onSubmit={handleCreateDefinition} className="stack">
+                <div className="field">
+                  <label className="label" htmlFor="def-json">
+                    Integration Definition JSON
+                  </label>
+                  <textarea
+                    id="def-json"
+                    className="textarea mono"
+                    rows={12}
+                    value={defJson}
+                    onChange={(e) => setDefJson(e.target.value)}
+                  />
+                </div>
+                <div className="form-footer">
+                  <Button type="submit" loading={savingDef}>
+                    Save &amp; Validate Definition
+                  </Button>
+                </div>
+              </form>
+            </CollapsiblePanel>
+
+            <CollapsiblePanel
+              title="Import OpenAPI 3.x Specification (YAML / JSON)"
+              subtitle="Generate a validated integration definition directly from an OpenAPI 3.x document."
+              badge={<StatusBadge tone="neutral">Advanced Import</StatusBadge>}
+              defaultOpen={false}
+            >
+              <form onSubmit={handleImportOpenApi} className="stack">
+                <div className="field">
+                  <label className="label" htmlFor="openapi-spec">
+                    OpenAPI 3.x Spec Content
+                  </label>
+                  <textarea
+                    id="openapi-spec"
+                    className="textarea mono"
+                    rows={12}
+                    placeholder="Paste OpenAPI 3.x YAML or JSON here..."
+                    value={openapiSpec}
+                    onChange={(e) => setOpenapiSpec(e.target.value)}
+                  />
+                </div>
+                <div className="form-footer">
+                  <Button
+                    type="submit"
+                    loading={importingOpenApi}
+                    disabled={!openapiSpec.trim()}
+                  >
+                    Validate &amp; Import OpenAPI
+                  </Button>
+                </div>
+              </form>
+            </CollapsiblePanel>
+          </>
+        )
       )}
 
-      <div className="card">
-        <h2 style={{ marginTop: 0, fontSize: 16 }}>
-          Integration Definitions ({definitions.length})
-        </h2>
-        {definitions.length === 0 ? (
-          <div style={{ color: "var(--muted)" }}>
-            No integration definitions configured yet.
-          </div>
-        ) : (
-          <table className="table">
-            <thead>
-              <tr>
-                <th>Version</th>
-                <th>Status</th>
-                <th>Validated</th>
-                <th>Operations</th>
-                <th>Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {definitions.map((d) => (
-                <tr key={d.id}>
-                  <td className="mono">v{d.version}</td>
-                  <td>
-                    <span
-                      className={`badge ${
-                        d.status === "active" ? "badge-ok" : ""
-                      }`}
-                    >
-                      {d.status}
-                    </span>
-                  </td>
-                  <td>
-                    {d.is_validated ? (
-                      <span className="badge badge-ok">validated</span>
-                    ) : (
-                      <span className="badge badge-danger">
-                        invalid ({d.validation_errors.join("; ")})
-                      </span>
-                    )}
-                  </td>
-                  <td className="mono">
-                    {d.resources.map((r) => `${r.method} ${r.name}`).join(", ")}
-                  </td>
-                  <td>
-                    {d.status !== "active" && d.is_validated && (
-                      <button
-                        className="btn"
-                        onClick={() => handleActivate(d.id)}
-                      >
-                        Activate
-                      </button>
-                    )}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
-      </div>
-
-      {activeDef && (
-        <div className="card">
-          <h2 style={{ marginTop: 0, fontSize: 16 }}>
-            Execute Test Operation (Active v{activeDef.version})
-          </h2>
-          <form
-            onSubmit={handleExecute}
-            style={{ display: "flex", gap: 12, alignItems: "flex-end", flexWrap: "wrap" }}
-          >
-            <div>
-              <label className="label">Resource operation</label>
-              <select
-                className="select"
-                value={execResource}
-                onChange={(e) => setExecResource(e.target.value)}
-              >
-                {activeDef.resources.map((r) => (
-                  <option key={r.name} value={r.name}>
-                    {r.method} {r.name} ({r.path})
-                  </option>
-                ))}
-              </select>
-            </div>
-            <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
-              <input
-                type="checkbox"
-                checked={execPaginate}
-                onChange={(e) => setExecPaginate(e.target.checked)}
-              />
-              Paginate all pages
-            </label>
-            <button className="btn" type="submit">
-              Execute via Integration Engine
-            </button>
-          </form>
-          {execResult && (
-            <div style={{ marginTop: 14 }}>
-              <div className="mono" style={{ marginBottom: 6 }}>
-                HTTP {execResult.status_code} | pages: {execResult.pages_fetched} |
-                corr: {execResult.correlation_id}
-              </div>
-              <pre
-                className="mono"
-                style={{
-                  background: "var(--bg)",
-                  padding: 12,
-                  borderRadius: 6,
-                  overflowX: "auto",
-                  maxHeight: 280,
-                }}
-              >
-                {JSON.stringify(execResult.items ?? execResult.data, null, 2)}
-              </pre>
-            </div>
-          )}
-        </div>
-      )}
-
-      <div className="grid grid-2">
-        <div className="card">
-          <h2 style={{ marginTop: 0, fontSize: 16 }}>
-            New Integration Definition (JSON)
-          </h2>
-          <form onSubmit={handleCreateDefinition} style={{ display: "grid", gap: 10 }}>
-            <textarea
-              className="textarea mono"
-              rows={12}
-              value={defJson}
-              onChange={(e) => setDefJson(e.target.value)}
-            />
-            <button className="btn" type="submit">
-              Save & Validate Definition
-            </button>
-          </form>
-        </div>
-
-        <div className="card">
-          <h2 style={{ marginTop: 0, fontSize: 16 }}>
-            Import OpenAPI 3.x Specification (YAML / JSON)
-          </h2>
-          <form onSubmit={handleImportOpenApi} style={{ display: "grid", gap: 10 }}>
-            <textarea
-              className="textarea mono"
-              rows={12}
-              placeholder="Paste OpenAPI 3.x YAML or JSON here..."
-              value={openapiSpec}
-              onChange={(e) => setOpenapiSpec(e.target.value)}
-            />
-            <button className="btn" type="submit">
-              Validate & Import OpenAPI
-            </button>
-          </form>
-        </div>
-      </div>
+      <ConfirmDialog
+        open={confirmRevoke}
+        title="Revoke active credentials?"
+        description="This immediately marks the active encrypted credential version as revoked. Outbound API calls, sync runs, and workflow actions using this connection will fail until new credentials are stored."
+        confirmLabel="Revoke Credentials"
+        confirmTone="danger"
+        loading={revokingCred}
+        onCancel={() => setConfirmRevoke(false)}
+        onConfirm={handleRevokeCredential}
+      />
     </div>
   );
 }

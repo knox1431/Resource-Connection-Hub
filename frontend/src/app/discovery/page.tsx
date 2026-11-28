@@ -7,6 +7,17 @@ import {
   RchApiError,
   apiRequest,
 } from "@/lib/api";
+import {
+  AlertBanner,
+  Button,
+  CollapsiblePanel,
+  EmptyState,
+  LoadingState,
+  PageHeader,
+  SectionCard,
+  StatusBadge,
+  TableWrap,
+} from "@/components/ui";
 
 const EXPLICIT_TEMPLATE = [
   {
@@ -15,7 +26,12 @@ const EXPLICIT_TEMPLATE = [
     fields: [
       { name: "ext_id", type: "string", required: true, read_only: true },
       { name: "company_name", type: "string", required: true, read_only: false },
-      { name: "contact_email", type: "email", required: false, read_only: false },
+      {
+        name: "contact_email",
+        type: "email",
+        required: false,
+        read_only: false,
+      },
     ],
     relationships: [],
     supported_operations: ["read", "list", "create"],
@@ -26,29 +42,39 @@ export default function CapabilityDiscoveryPage() {
   const [connections, setConnections] = useState<ConnectionItem[]>([]);
   const [selectedConnId, setSelectedConnId] = useState("");
   const [metadataPath, setMetadataPath] = useState("/meta/schema");
-  const [capabilities, setCapabilities] = useState<DiscoveredCapabilityItem[]>([]);
+  const [capabilities, setCapabilities] = useState<DiscoveredCapabilityItem[]>(
+    []
+  );
   const [explicitJson, setExplicitJson] = useState(
     JSON.stringify(EXPLICIT_TEMPLATE, null, 2)
   );
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [discovering, setDiscovering] = useState(false);
+  const [savingExplicit, setSavingExplicit] = useState(false);
 
   async function loadConnections() {
+    setLoading(true);
     try {
       const conns = await apiRequest<ConnectionItem[]>("/api/v1/connections");
       setConnections(conns);
       if (conns.length > 0 && !selectedConnId) {
         setSelectedConnId(conns[0].id);
+      } else if (conns.length === 0) {
+        setLoading(false);
       }
     } catch (err) {
       setError(
         err instanceof RchApiError ? err.message : "Failed to load connections."
       );
+      setLoading(false);
     }
   }
 
   async function loadCapabilities(connId: string) {
     if (!connId) return;
+    setLoading(true);
     setError(null);
     try {
       const data = await apiRequest<DiscoveredCapabilityItem[]>(
@@ -61,6 +87,8 @@ export default function CapabilityDiscoveryPage() {
           ? err.message
           : "Failed to load discovered capabilities."
       );
+    } finally {
+      setLoading(false);
     }
   }
 
@@ -79,6 +107,7 @@ export default function CapabilityDiscoveryPage() {
     if (!selectedConnId) return;
     setError(null);
     setNotice(null);
+    setDiscovering(true);
     try {
       const res = await apiRequest<{
         metadata_supported: boolean;
@@ -97,6 +126,8 @@ export default function CapabilityDiscoveryPage() {
           ? `[${err.category}] ${err.message}`
           : "Capability discovery failed."
       );
+    } finally {
+      setDiscovering(false);
     }
   }
 
@@ -112,6 +143,7 @@ export default function CapabilityDiscoveryPage() {
       setError("Explicit resource definitions JSON is invalid.");
       return;
     }
+    setSavingExplicit(true);
     try {
       const res = await apiRequest<DiscoveredCapabilityItem[]>(
         `/api/v1/connections/${selectedConnId}/capabilities/explicit`,
@@ -127,157 +159,261 @@ export default function CapabilityDiscoveryPage() {
           ? err.message
           : "Failed to save explicit capabilities."
       );
+    } finally {
+      setSavingExplicit(false);
     }
   }
 
+  const selectedConn = connections.find((c) => c.id === selectedConnId);
+
   return (
     <div>
-      <h1 style={{ marginTop: 0 }}>Capability discovery</h1>
-      <p style={{ color: "var(--muted)" }}>
-        Retrieve live external metadata schemas or register explicit resource
-        definitions, showing supported and unsupported operations accurately.
-      </p>
+      <PageHeader
+        title="Capability discovery"
+        subtitle="Inspect live external metadata schemas or register explicit resource definitions, displaying supported and unsupported operations transparently."
+        actions={
+          selectedConnId && (
+            <Button
+              variant="secondary"
+              loading={loading}
+              onClick={() => loadCapabilities(selectedConnId)}
+            >
+              Refresh
+            </Button>
+          )
+        }
+      />
 
-      {error && <div className="error-box">{error}</div>}
+      {error && (
+        <AlertBanner
+          tone="error"
+          title="Discovery error"
+          message={error}
+          onDismiss={() => setError(null)}
+        />
+      )}
       {notice && (
-        <div className="card" style={{ borderColor: "var(--ok)" }}>
-          {notice}
-        </div>
+        <AlertBanner
+          tone="success"
+          message={notice}
+          onDismiss={() => setNotice(null)}
+        />
       )}
 
-      <div className="card">
-        <form
-          onSubmit={handleRunDiscovery}
-          style={{ display: "flex", gap: 12, alignItems: "flex-end", flexWrap: "wrap" }}
-        >
-          <div style={{ minWidth: 260 }}>
-            <label className="label">Integration Connection</label>
-            <select
-              className="select"
-              value={selectedConnId}
-              onChange={(e) => setSelectedConnId(e.target.value)}
-            >
-              {connections.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name} {c.is_test_provider ? "[TEST PROVIDER]" : ""}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div style={{ minWidth: 220 }}>
-            <label className="label">Metadata Endpoint Path</label>
-            <input
-              className="input mono"
-              value={metadataPath}
-              onChange={(e) => setMetadataPath(e.target.value)}
+      <SectionCard
+        title="Live Metadata Discovery"
+        subtitle="Select an integration connection and query its metadata endpoint."
+      >
+        {connections.length === 0 && !loading ? (
+          <EmptyState
+            title="No connections available"
+            description="Create a connection on the Connections screen before running capability discovery."
+          />
+        ) : (
+          <form onSubmit={handleRunDiscovery} className="stack">
+            <div className="grid grid-2">
+              <div className="field">
+                <label className="label" htmlFor="disc-conn">
+                  Integration Connection
+                </label>
+                <select
+                  id="disc-conn"
+                  className="select"
+                  value={selectedConnId}
+                  onChange={(e) => setSelectedConnId(e.target.value)}
+                >
+                  {connections.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                      {c.is_test_provider ? " [TEST PROVIDER]" : ""}
+                    </option>
+                  ))}
+                </select>
+                {selectedConn?.is_test_provider && (
+                  <span className="field-hint">
+                    Selected connection targets the non-production local test
+                    provider.
+                  </span>
+                )}
+              </div>
+              <div className="field">
+                <label className="label" htmlFor="disc-path">
+                  Metadata Endpoint Path
+                </label>
+                <input
+                  id="disc-path"
+                  className="input mono"
+                  value={metadataPath}
+                  onChange={(e) => setMetadataPath(e.target.value)}
+                />
+                <span className="field-hint">
+                  Relative path queried against the connection&apos;s base URL.
+                </span>
+              </div>
+            </div>
+            <div className="form-footer">
+              <Button
+                type="submit"
+                loading={discovering}
+                disabled={!selectedConnId}
+              >
+                Run Live Discovery
+              </Button>
+            </div>
+          </form>
+        )}
+      </SectionCard>
+
+      <SectionCard
+        title="Discovered & Configured Resources"
+        count={capabilities.length}
+        subtitle="Explicit separation of supported and unsupported operations for downstream mapping and workflow safety."
+      >
+        {loading && capabilities.length === 0 ? (
+          <LoadingState label="Loading recorded capabilities..." />
+        ) : capabilities.length === 0 ? (
+          <EmptyState
+            title="No capabilities recorded for this connection"
+            description="Run Live Discovery above to introspect provider metadata, or expand Explicit Resource Definitions below if the provider does not expose a metadata schema."
+          />
+        ) : (
+          <TableWrap>
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>Resource &amp; Source</th>
+                  <th>Supported Ops</th>
+                  <th>Unsupported Ops</th>
+                  <th>Fields &amp; Types</th>
+                  <th>Relationships</th>
+                </tr>
+              </thead>
+              <tbody>
+                {capabilities.map((cap) => (
+                  <tr key={cap.id}>
+                    <td>
+                      <div className="mono cell-primary">
+                        {cap.resource_name}
+                      </div>
+                      <div
+                        className="mono cell-muted"
+                        style={{ marginTop: 2, marginBottom: 6 }}
+                      >
+                        {cap.endpoint_path || "No endpoint path"}
+                      </div>
+                      <StatusBadge
+                        tone={cap.metadata_available ? "ok" : "warn"}
+                      >
+                        {cap.discovery_source}
+                      </StatusBadge>
+                    </td>
+                    <td>
+                      <div className="row" style={{ gap: 4 }}>
+                        {cap.supported_operations.length > 0 ? (
+                          cap.supported_operations.map((op) => (
+                            <StatusBadge key={op} tone="ok">
+                              {op}
+                            </StatusBadge>
+                          ))
+                        ) : (
+                          <span className="cell-muted">None</span>
+                        )}
+                      </div>
+                    </td>
+                    <td>
+                      <div className="row" style={{ gap: 4 }}>
+                        {cap.unsupported_operations.length > 0 ? (
+                          cap.unsupported_operations.map((op) => (
+                            <StatusBadge key={op} tone="danger">
+                              {op}
+                            </StatusBadge>
+                          ))
+                        ) : (
+                          <span className="cell-muted">None</span>
+                        )}
+                      </div>
+                    </td>
+                    <td>
+                      <div className="stack-sm mono" style={{ gap: 3 }}>
+                        {cap.fields.map((f) => (
+                          <div key={f.name} style={{ fontSize: 12 }}>
+                            <span className="cell-primary">{f.name}</span>
+                            <span className="cell-muted">: {f.type}</span>
+                            {f.required && (
+                              <span
+                                style={{
+                                  color: "var(--warn)",
+                                  marginLeft: 4,
+                                }}
+                                title="Required field"
+                              >
+                                *
+                              </span>
+                            )}
+                            {f.read_only && (
+                              <span
+                                className="cell-muted"
+                                style={{ marginLeft: 4 }}
+                              >
+                                [ro]
+                              </span>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </td>
+                    <td className="mono cell-wrap">
+                      {cap.relationships.length > 0 ? (
+                        <div className="stack-sm" style={{ gap: 3 }}>
+                          {cap.relationships.map((r) => (
+                            <div key={`${r.field}-${r.target_resource}`}>
+                              {r.field} &rarr; {r.target_resource}
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <span className="cell-muted">None</span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </TableWrap>
+        )}
+      </SectionCard>
+
+      <CollapsiblePanel
+        title="Explicit Resource Definitions (Fallback)"
+        subtitle="Manually declare resources, fields, and supported operations when a provider does not expose live metadata discovery."
+        badge={<StatusBadge tone="neutral">Fallback JSON</StatusBadge>}
+        defaultOpen={false}
+      >
+        <form onSubmit={handleSaveExplicit} className="stack">
+          <div className="field">
+            <label className="label" htmlFor="explicit-json">
+              Resource Definitions JSON Array
+            </label>
+            <textarea
+              id="explicit-json"
+              className="textarea mono"
+              rows={10}
+              value={explicitJson}
+              onChange={(e) => setExplicitJson(e.target.value)}
             />
           </div>
-          <button className="btn" type="submit" disabled={!selectedConnId}>
-            Run Live Discovery
-          </button>
-        </form>
-      </div>
-
-      <div className="card">
-        <h2 style={{ marginTop: 0, fontSize: 16 }}>
-          Discovered & Configured Resources ({capabilities.length})
-        </h2>
-        {capabilities.length === 0 ? (
-          <div style={{ color: "var(--muted)" }}>
-            No capabilities recorded for this connection yet.
-          </div>
-        ) : (
-          <table className="table">
-            <thead>
-              <tr>
-                <th>Resource & Source</th>
-                <th>Supported Ops</th>
-                <th>Unsupported Ops</th>
-                <th>Fields & Types</th>
-                <th>Relationships</th>
-              </tr>
-            </thead>
-            <tbody>
-              {capabilities.map((cap) => (
-                <tr key={cap.id}>
-                  <td>
-                    <div className="mono" style={{ fontWeight: 600 }}>
-                      {cap.resource_name}
-                    </div>
-                    <div className="mono" style={{ color: "var(--muted)" }}>
-                      {cap.endpoint_path || "-"}
-                    </div>
-                    <span
-                      className={`badge ${
-                        cap.metadata_available ? "badge-ok" : "badge-warn"
-                      }`}
-                    >
-                      {cap.discovery_source}
-                    </span>
-                  </td>
-                  <td>
-                    {cap.supported_operations.map((op) => (
-                      <span
-                        key={op}
-                        className="badge badge-ok"
-                        style={{ marginRight: 4, marginBottom: 4 }}
-                      >
-                        {op}
-                      </span>
-                    ))}
-                  </td>
-                  <td>
-                    {cap.unsupported_operations.map((op) => (
-                      <span
-                        key={op}
-                        className="badge badge-danger"
-                        style={{ marginRight: 4, marginBottom: 4 }}
-                      >
-                        {op}
-                      </span>
-                    ))}
-                  </td>
-                  <td className="mono">
-                    {cap.fields.map((f) => (
-                      <div key={f.name}>
-                        {f.name}: {f.type}
-                        {f.required ? " *" : ""}
-                        {f.read_only ? " [ro]" : ""}
-                      </div>
-                    ))}
-                  </td>
-                  <td className="mono">
-                    {cap.relationships.length > 0
-                      ? cap.relationships
-                          .map((r) => `${r.field} -> ${r.target_resource}`)
-                          .join(", ")
-                      : "None"}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
-      </div>
-
-      <div className="card">
-        <h2 style={{ marginTop: 0, fontSize: 16 }}>
-          Explicit Resource Definitions (Fallback when Metadata Discovery is Unavailable)
-        </h2>
-        <form onSubmit={handleSaveExplicit} style={{ display: "grid", gap: 10 }}>
-          <textarea
-            className="textarea mono"
-            rows={10}
-            value={explicitJson}
-            onChange={(e) => setExplicitJson(e.target.value)}
-          />
-          <div>
-            <button className="btn btn-secondary" type="submit" disabled={!selectedConnId}>
+          <div className="form-footer">
+            <Button
+              type="submit"
+              variant="secondary"
+              loading={savingExplicit}
+              disabled={!selectedConnId}
+            >
               Save Explicit Resource Definitions
-            </button>
+            </Button>
           </div>
         </form>
-      </div>
+      </CollapsiblePanel>
     </div>
   );
 }

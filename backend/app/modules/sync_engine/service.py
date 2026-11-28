@@ -5,11 +5,13 @@ import hmac
 import json
 import random
 import uuid
-from datetime import timedelta
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.crypto import decrypt_secret_dict, encrypt_secret_dict
@@ -21,20 +23,38 @@ from app.core.telemetry import get_correlation_id
 from app.modules.audit.service import record_audit_event
 from app.modules.canonical_model.models import (
     CANONICAL_SCHEMA_VERSION,
+    Contact,
     Customer,
     ExternalRecordLink,
+    GoodsReceipt,
+    GoodsReceiptLine,
     InventoryBalance,
     InventoryLocation,
     Product,
+    PurchaseOrderLine,
+    PurchaseOrderReference,
     SalesOrder,
     Vendor,
 )
 from app.modules.connector_registry.models import ConnectorManifest
+from app.modules.identity_resolution.service import (
+    ResolutionOutcome,
+    check_product_compatibility,
+    normalize_code,
+    queue_identity_ambiguity,
+    resolve_contact_identity,
+    resolve_customer_identity,
+    resolve_product_identity,
+    resolve_vendor_identity,
+    sanitize_payload_summary,
+)
 from app.modules.integration_engine.models import IntegrationConnection
 from app.modules.integration_engine.schemas import ExecuteRequestInput
 from app.modules.integration_engine.service import execute_connection_request
 from app.modules.mapping_engine.models import FieldMapping
 from app.modules.mapping_engine.service import execute_mapping_rules
+from app.modules.ownership.schemas import EvaluateUpdateRequest
+from app.modules.ownership.service import evaluate_field_update
 from app.modules.sync_engine.models import (
     IdempotencyRecord,
     OutboxEvent,
@@ -261,14 +281,104 @@ def dispatch_pending_outbox(db: Session, *, limit: int = 50) -> int:
     return published
 
 
+def _parse_iso_dt(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str) and value.strip():
+        try:
+            return datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_uuid_or_none(value: Any) -> uuid.UUID | None:
+    if isinstance(value, uuid.UUID):
+        return value
+    if isinstance(value, str) and value.strip():
+        try:
+            return uuid.UUID(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _norm_eval_val(val: Any) -> Any:
+    if isinstance(val, Decimal):
+        return float(val)
+    return val
+
+
+def _apply_owned_fields(
+    db: Session,
+    *,
+    org_id: uuid.UUID,
+    entity_type: str,
+    obj: Any,
+    event: SyncEvent,
+    updates: dict[str, Any],
+    numeric_fields: frozenset[str] = frozenset(),
+) -> bool:
+    """Evaluate field-level ownership before mutating an existing canonical entity.
+
+    Returns True if at least one field was updated on `obj`.
+    """
+    existing_src = _parse_uuid_or_none((getattr(obj, "provenance", None) or {}).get("source_connection_id"))
+    existing_dt = getattr(obj, "as_of_timestamp", None) or getattr(obj, "updated_at", None)
+    raw_in_dt = (event.payload or {}).get("updated_at") or (event.payload or {}).get("modified")
+    incoming_dt = _parse_iso_dt(raw_in_dt)
+
+    any_applied = False
+    for field_name, raw_incoming in updates.items():
+        if raw_incoming is None:
+            continue
+        existing_val = getattr(obj, field_name, None)
+        eval_existing = _norm_eval_val(existing_val)
+        eval_incoming = float(raw_incoming) if field_name in numeric_fields else raw_incoming
+
+        decision = evaluate_field_update(
+            db,
+            organization_id=org_id,
+            actor_user_id=None,
+            req=EvaluateUpdateRequest(
+                entity_type=entity_type,
+                entity_id=str(obj.id),
+                field_name=field_name,
+                existing_value=eval_existing,
+                incoming_value=eval_incoming,
+                existing_source_connection_id=existing_src,
+                incoming_source_connection_id=event.connection_id,
+                existing_updated_at=existing_dt,
+                incoming_updated_at=incoming_dt,
+                incoming_timestamp_reliable=incoming_dt is not None,
+            ),
+            commit=False,
+        )
+        if decision.decision == "apply_incoming":
+            new_val = (
+                Decimal(str(decision.resulting_value))
+                if field_name in numeric_fields and decision.resulting_value is not None
+                else decision.resulting_value
+            )
+            setattr(obj, field_name, new_val)
+            any_applied = True
+    return any_applied
+
+
+@dataclass
+class _UpsertResult:
+    entity_id: uuid.UUID | None
+    resolution: ResolutionOutcome | None = None
+
+
 def _upsert_canonical_from_mapped(
     db: Session,
     *,
     event: SyncEvent,
     canonical_data: dict[str, Any],
     unknown_fields: dict[str, Any],
-) -> uuid.UUID:
-    """Materialize mapped data into canonical tables with ExternalRecordLink & ownership checks."""
+) -> _UpsertResult:
+    """Materialize mapped data into canonical tables with identity resolution, ExternalRecordLink & ownership checks."""
     org_id = event.organization_id
     entity_type = event.canonical_entity_type
     extensions = canonical_data.pop("extensions", {}) or {}
@@ -292,13 +402,31 @@ def _upsert_canonical_from_mapped(
 
     entity_id: uuid.UUID
     if entity_type == "customer":
-        obj = db.get(Customer, link.canonical_entity_id) if link else None
+        res = resolve_customer_identity(
+            db,
+            organization_id=org_id,
+            connection_id=event.connection_id,
+            external_resource=event.external_resource,
+            external_record_id=event.external_record_id,
+            canonical_data=canonical_data,
+            extensions=extensions,
+            unknown_fields=unknown_fields,
+            sync_run_id=event.sync_run_id,
+            sync_event_id=event.id,
+            correlation_id=event.correlation_id,
+        )
+        if res.outcome in ("ambiguous", "deferred"):
+            return _UpsertResult(entity_id=None, resolution=res)
+        if res.external_link is not None:
+            link = res.external_link
+
+        obj = db.get(Customer, res.canonical_entity_id) if res.outcome == "matched" and res.canonical_entity_id else None
         if obj is None:
             obj = Customer(
                 organization_id=org_id,
-                customer_code=canonical_data.get("customer_code") or event.external_record_id,
+                customer_code=res.normalized_identifiers.get("customer_code"),
                 name=canonical_data.get("name") or event.external_record_id,
-                email=canonical_data.get("email"),
+                email=res.normalized_identifiers.get("email"),
                 currency=canonical_data.get("currency") or "USD",
                 status=canonical_data.get("status") or "active",
                 schema_version=CANONICAL_SCHEMA_VERSION,
@@ -309,25 +437,144 @@ def _upsert_canonical_from_mapped(
             db.add(obj)
             db.flush()
         else:
-            for field in ("customer_code", "name", "email", "currency", "status"):
-                if field in canonical_data and canonical_data[field] is not None:
-                    setattr(obj, field, canonical_data[field])
-            obj.provenance = provenance
-            obj.extensions = {**obj.extensions, **extensions}
-            obj.unknown_fields = {**obj.unknown_fields, **unknown_fields}
+            applied = _apply_owned_fields(
+                db,
+                org_id=org_id,
+                entity_type="customer",
+                obj=obj,
+                event=event,
+                updates={
+                    "customer_code": res.normalized_identifiers.get("customer_code") or canonical_data.get("customer_code"),
+                    "name": canonical_data.get("name"),
+                    "email": res.normalized_identifiers.get("email") or canonical_data.get("email"),
+                    "currency": canonical_data.get("currency"),
+                    "status": canonical_data.get("status"),
+                },
+            )
+            if applied:
+                obj.provenance = provenance
+                obj.extensions = {**obj.extensions, **extensions}
+                obj.unknown_fields = {**obj.unknown_fields, **unknown_fields}
+        entity_id = obj.id
+
+    elif entity_type == "contact":
+        cust_id: uuid.UUID | None = None
+        cust_ext = canonical_data.get("customer_ext_id")
+        unresolved: dict[str, Any] = dict(unknown_fields)
+        if cust_ext:
+            cust_link = db.execute(
+                select(ExternalRecordLink).where(
+                    ExternalRecordLink.organization_id == org_id,
+                    ExternalRecordLink.connection_id == event.connection_id,
+                    ExternalRecordLink.canonical_entity_type == "customer",
+                    ExternalRecordLink.external_record_id == str(cust_ext),
+                )
+            ).scalar_one_or_none()
+            if cust_link is not None:
+                cust_id = cust_link.canonical_entity_id
+            else:
+                unresolved["unresolved_customer_ext_id"] = str(cust_ext)
+
+        res = resolve_contact_identity(
+            db,
+            organization_id=org_id,
+            connection_id=event.connection_id,
+            external_resource=event.external_resource,
+            external_record_id=event.external_record_id,
+            canonical_data=canonical_data,
+            incoming_customer_id=cust_id,
+            extensions=extensions,
+            unknown_fields=unknown_fields,
+            sync_run_id=event.sync_run_id,
+            sync_event_id=event.id,
+            correlation_id=event.correlation_id,
+        )
+        if res.outcome in ("ambiguous", "deferred"):
+            return _UpsertResult(entity_id=None, resolution=res)
+        if res.external_link is not None:
+            link = res.external_link
+
+        obj = db.get(Contact, res.canonical_entity_id) if res.outcome == "matched" and res.canonical_entity_id else None
+        if obj is None:
+            first_n = canonical_data.get("first_name")
+            last_n = canonical_data.get("last_name")
+            full_n = canonical_data.get("full_name") or (
+                " ".join(p for p in (first_n, last_n) if p).strip() or None
+            )
+            obj = Contact(
+                organization_id=org_id,
+                customer_id=cust_id,
+                first_name=first_n,
+                last_name=last_n,
+                full_name=full_n,
+                email=res.normalized_identifiers.get("email"),
+                phone=canonical_data.get("phone"),
+                job_title=canonical_data.get("job_title"),
+                status=canonical_data.get("status") or "active",
+                schema_version=CANONICAL_SCHEMA_VERSION,
+                provenance=provenance,
+                extensions=extensions,
+                unknown_fields=unresolved,
+            )
+            db.add(obj)
+            db.flush()
+        else:
+            applied = _apply_owned_fields(
+                db,
+                org_id=org_id,
+                entity_type="contact",
+                obj=obj,
+                event=event,
+                updates={
+                    "first_name": canonical_data.get("first_name"),
+                    "last_name": canonical_data.get("last_name"),
+                    "full_name": canonical_data.get("full_name"),
+                    "email": res.normalized_identifiers.get("email") or canonical_data.get("email"),
+                    "phone": canonical_data.get("phone"),
+                    "job_title": canonical_data.get("job_title"),
+                    "status": canonical_data.get("status"),
+                },
+            )
+            if cust_id is not None and obj.customer_id is None:
+                obj.customer_id = cust_id
+                applied = True
+            if applied:
+                obj.provenance = provenance
+                obj.extensions = {**obj.extensions, **extensions}
+                obj.unknown_fields = {**obj.unknown_fields, **unresolved}
         entity_id = obj.id
 
     elif entity_type == "product":
-        sku = canonical_data.get("sku") or event.external_record_id
-        obj = db.execute(
-            select(Product).where(Product.organization_id == org_id, Product.sku == sku)
-        ).scalar_one_or_none()
+        res = resolve_product_identity(
+            db,
+            organization_id=org_id,
+            connection_id=event.connection_id,
+            external_resource=event.external_resource,
+            external_record_id=event.external_record_id,
+            canonical_data=canonical_data,
+            extensions=extensions,
+            sync_run_id=event.sync_run_id,
+            sync_event_id=event.id,
+            correlation_id=event.correlation_id,
+        )
+        if res.outcome in ("ambiguous", "deferred"):
+            return _UpsertResult(entity_id=None, resolution=res)
+        if res.external_link is not None:
+            link = res.external_link
+
+        obj = db.get(Product, res.canonical_entity_id) if res.outcome == "matched" and res.canonical_entity_id else None
         if obj is None:
-            obj = Product(
+            norm_sku = res.normalized_identifiers["sku"]
+            sales_p = canonical_data.get("sales_price")
+            new_prod = Product(
                 organization_id=org_id,
-                sku=sku,
-                name=canonical_data.get("name") or sku,
+                sku=norm_sku,
+                name=canonical_data.get("name") or norm_sku,
+                description=canonical_data.get("description"),
+                product_type=canonical_data.get("product_type"),
+                uom=canonical_data.get("uom"),
                 unit_cost=Decimal(str(canonical_data.get("unit_cost", 0))),
+                sales_price=Decimal(str(sales_p)) if sales_p is not None else None,
                 currency=canonical_data.get("currency") or "USD",
                 status=canonical_data.get("status") or "active",
                 schema_version=CANONICAL_SCHEMA_VERSION,
@@ -335,33 +582,169 @@ def _upsert_canonical_from_mapped(
                 extensions=extensions,
                 unknown_fields=unknown_fields,
             )
-            db.add(obj)
-            db.flush()
+            try:
+                with db.begin_nested():
+                    db.add(new_prod)
+                    db.flush()
+                obj = new_prod
+            except IntegrityError:
+                obj = db.execute(
+                    select(Product).where(
+                        Product.organization_id == org_id,
+                        func.upper(func.trim(Product.sku)) == norm_sku,
+                    )
+                ).scalar_one_or_none()
+                if obj is None:
+                    raise
+                ok, compat_reason = check_product_compatibility(
+                    candidate=obj, canonical_data=canonical_data, extensions=extensions
+                )
+                if not ok:
+                    summary = sanitize_payload_summary(
+                        canonical_entity_type="product", canonical_data=canonical_data, extensions=extensions
+                    )
+                    amb = queue_identity_ambiguity(
+                        db,
+                        organization_id=org_id,
+                        connection_id=event.connection_id,
+                        canonical_entity_type="product",
+                        external_resource=event.external_resource,
+                        external_record_id=event.external_record_id,
+                        candidate_entity_ids=[obj.id],
+                        incoming_payload_summary={**summary, "incompatibility": compat_reason},
+                        match_reason="ambiguous_sku_match",
+                        sync_run_id=event.sync_run_id,
+                        sync_event_id=event.id,
+                        correlation_id=event.correlation_id,
+                    )
+                    return _UpsertResult(
+                        entity_id=None,
+                        resolution=ResolutionOutcome(
+                            outcome="ambiguous",
+                            ambiguity_id=amb.id,
+                            match_reason="ambiguous_sku_match",
+                            candidate_entity_ids=[obj.id],
+                        ),
+                    )
+                applied = _apply_owned_fields(
+                    db,
+                    org_id=org_id,
+                    entity_type="product",
+                    obj=obj,
+                    event=event,
+                    updates={
+                        "name": canonical_data.get("name"),
+                        "description": canonical_data.get("description"),
+                        "product_type": canonical_data.get("product_type"),
+                        "uom": canonical_data.get("uom"),
+                        "unit_cost": canonical_data.get("unit_cost"),
+                        "sales_price": canonical_data.get("sales_price"),
+                        "currency": canonical_data.get("currency"),
+                        "status": canonical_data.get("status"),
+                    },
+                    numeric_fields=frozenset({"unit_cost", "sales_price"}),
+                )
+                if applied:
+                    obj.provenance = provenance
         else:
-            if canonical_data.get("name"):
-                obj.name = canonical_data["name"]
-            if canonical_data.get("unit_cost") is not None:
-                obj.unit_cost = Decimal(str(canonical_data["unit_cost"]))
-            obj.provenance = provenance
+            applied = _apply_owned_fields(
+                db,
+                org_id=org_id,
+                entity_type="product",
+                obj=obj,
+                event=event,
+                updates={
+                    "name": canonical_data.get("name"),
+                    "description": canonical_data.get("description"),
+                    "product_type": canonical_data.get("product_type"),
+                    "uom": canonical_data.get("uom"),
+                    "unit_cost": canonical_data.get("unit_cost"),
+                    "sales_price": canonical_data.get("sales_price"),
+                    "currency": canonical_data.get("currency"),
+                    "status": canonical_data.get("status"),
+                },
+                numeric_fields=frozenset({"unit_cost", "sales_price"}),
+            )
+            if applied:
+                obj.provenance = provenance
         entity_id = obj.id
 
     elif entity_type == "inventory_balance":
-        prod_ext = str(canonical_data.get("product_ext_id") or event.external_record_id)
+        prod_ext = canonical_data.get("product_ext_id")
+        raw_sku = canonical_data.get("sku")
         loc_code = str(canonical_data.get("location_code") or "DEFAULT")
 
-        prod = db.execute(
-            select(Product).where(Product.organization_id == org_id, Product.sku == prod_ext)
-        ).scalar_one_or_none()
+        prod: Product | None = None
+        if prod_ext:
+            prod_link = db.execute(
+                select(ExternalRecordLink).where(
+                    ExternalRecordLink.organization_id == org_id,
+                    ExternalRecordLink.connection_id == event.connection_id,
+                    ExternalRecordLink.canonical_entity_type == "product",
+                    ExternalRecordLink.external_record_id == str(prod_ext),
+                )
+            ).scalar_one_or_none()
+            if prod_link is not None:
+                prod = db.get(Product, prod_link.canonical_entity_id)
+
         if prod is None:
-            prod = Product(
-                organization_id=org_id,
-                sku=prod_ext,
-                name=prod_ext,
-                schema_version=CANONICAL_SCHEMA_VERSION,
-                provenance=provenance,
-            )
-            db.add(prod)
-            db.flush()
+            sku_candidate = normalize_code(raw_sku or prod_ext)
+            if not sku_candidate:
+                summary = sanitize_payload_summary(
+                    canonical_entity_type="inventory_balance",
+                    canonical_data=canonical_data,
+                    extensions=extensions,
+                )
+                amb = queue_identity_ambiguity(
+                    db,
+                    organization_id=org_id,
+                    connection_id=event.connection_id,
+                    canonical_entity_type="inventory_balance",
+                    external_resource=event.external_resource,
+                    external_record_id=event.external_record_id,
+                    candidate_entity_ids=[],
+                    incoming_payload_summary=summary,
+                    match_reason="manual_review_required",
+                    sync_run_id=event.sync_run_id,
+                    sync_event_id=event.id,
+                    correlation_id=event.correlation_id,
+                )
+                return _UpsertResult(
+                    entity_id=None,
+                    resolution=ResolutionOutcome(
+                        outcome="deferred",
+                        ambiguity_id=amb.id,
+                        match_reason="manual_review_required",
+                    ),
+                )
+            prod = db.execute(
+                select(Product).where(
+                    Product.organization_id == org_id,
+                    func.upper(func.trim(Product.sku)) == sku_candidate,
+                )
+            ).scalar_one_or_none()
+            if prod is None:
+                new_prod = Product(
+                    organization_id=org_id,
+                    sku=sku_candidate,
+                    name=sku_candidate,
+                    schema_version=CANONICAL_SCHEMA_VERSION,
+                    provenance=provenance,
+                )
+                try:
+                    with db.begin_nested():
+                        db.add(new_prod)
+                        db.flush()
+                    prod = new_prod
+                except IntegrityError:
+                    prod = db.execute(
+                        select(Product).where(
+                            Product.organization_id == org_id,
+                            func.upper(func.trim(Product.sku)) == sku_candidate,
+                        )
+                    ).scalar_one_or_none()
+                    if prod is None:
+                        raise
 
         loc = db.execute(
             select(InventoryLocation).where(
@@ -397,6 +780,7 @@ def _upsert_canonical_from_mapped(
                 on_hand_qty=on_hand,
                 reserved_qty=reserved,
                 available_qty=avail,
+                uom=canonical_data.get("uom"),
                 as_of_timestamp=utcnow(),
                 schema_version=CANONICAL_SCHEMA_VERSION,
                 provenance=provenance,
@@ -406,12 +790,64 @@ def _upsert_canonical_from_mapped(
             db.add(bal)
             db.flush()
         else:
-            bal.on_hand_qty = on_hand
-            bal.reserved_qty = reserved
-            bal.available_qty = avail
-            bal.as_of_timestamp = utcnow()
-            bal.provenance = provenance
+            applied = _apply_owned_fields(
+                db,
+                org_id=org_id,
+                entity_type="inventory_balance",
+                obj=bal,
+                event=event,
+                updates={
+                    "on_hand_qty": on_hand,
+                    "reserved_qty": reserved,
+                    "available_qty": avail,
+                    "uom": canonical_data.get("uom"),
+                },
+                numeric_fields=frozenset({"on_hand_qty", "reserved_qty", "available_qty"}),
+            )
+            if applied:
+                bal.as_of_timestamp = utcnow()
+                bal.provenance = provenance
         entity_id = bal.id
+
+    elif entity_type == "inventory_location":
+        loc_code = str(canonical_data.get("code") or event.external_record_id)
+        loc = db.execute(
+            select(InventoryLocation).where(
+                InventoryLocation.organization_id == org_id, InventoryLocation.code == loc_code
+            )
+        ).scalar_one_or_none()
+        if loc is None:
+            loc = InventoryLocation(
+                organization_id=org_id,
+                code=loc_code,
+                name=str(canonical_data.get("name") or loc_code),
+                location_type=str(canonical_data.get("location_type") or "warehouse"),
+                warehouse_code=canonical_data.get("warehouse_code"),
+                company_code=canonical_data.get("company_code"),
+                schema_version=CANONICAL_SCHEMA_VERSION,
+                provenance=provenance,
+                extensions=extensions,
+                unknown_fields=unknown_fields,
+            )
+            db.add(loc)
+            db.flush()
+        else:
+            applied = _apply_owned_fields(
+                db,
+                org_id=org_id,
+                entity_type="inventory_location",
+                obj=loc,
+                event=event,
+                updates={
+                    "name": canonical_data.get("name"),
+                    "location_type": canonical_data.get("location_type"),
+                    "warehouse_code": canonical_data.get("warehouse_code"),
+                    "company_code": canonical_data.get("company_code"),
+                },
+            )
+            if applied:
+                loc.provenance = provenance
+        entity_id = loc.id
 
     elif entity_type == "sales_order":
         order_num = str(canonical_data.get("order_number") or event.external_record_id)
@@ -435,28 +871,482 @@ def _upsert_canonical_from_mapped(
             db.add(order)
             db.flush()
         else:
-            order.status = str(canonical_data.get("status") or order.status)
-            order.total_amount = Decimal(str(canonical_data.get("total_amount", order.total_amount)))
-            order.provenance = provenance
+            applied = _apply_owned_fields(
+                db,
+                org_id=org_id,
+                entity_type="sales_order",
+                obj=order,
+                event=event,
+                updates={
+                    "status": canonical_data.get("status"),
+                    "total_amount": canonical_data.get("total_amount"),
+                    "currency": canonical_data.get("currency"),
+                },
+                numeric_fields=frozenset({"total_amount"}),
+            )
+            if applied:
+                order.provenance = provenance
         entity_id = order.id
 
     elif entity_type == "vendor":
-        v_code = str(canonical_data.get("vendor_code") or event.external_record_id)
-        v = db.execute(
-            select(Vendor).where(Vendor.organization_id == org_id, Vendor.vendor_code == v_code)
-        ).scalar_one_or_none()
+        res = resolve_vendor_identity(
+            db,
+            organization_id=org_id,
+            connection_id=event.connection_id,
+            external_resource=event.external_resource,
+            external_record_id=event.external_record_id,
+            canonical_data=canonical_data,
+            extensions=extensions,
+            unknown_fields=unknown_fields,
+            sync_run_id=event.sync_run_id,
+            sync_event_id=event.id,
+            correlation_id=event.correlation_id,
+        )
+        if res.outcome in ("ambiguous", "deferred"):
+            return _UpsertResult(entity_id=None, resolution=res)
+        if res.external_link is not None:
+            link = res.external_link
+
+        v = db.get(Vendor, res.canonical_entity_id) if res.outcome == "matched" and res.canonical_entity_id else None
         if v is None:
-            v = Vendor(
+            norm_vcode = res.normalized_identifiers["vendor_code"]
+            new_vendor = Vendor(
                 organization_id=org_id,
-                vendor_code=v_code,
-                name=str(canonical_data.get("name") or v_code),
+                vendor_code=norm_vcode,
+                name=str(canonical_data.get("name") or norm_vcode),
                 contact_email=canonical_data.get("contact_email"),
+                phone=canonical_data.get("phone"),
+                address=canonical_data.get("address"),
+                currency=canonical_data.get("currency"),
+                payment_terms=canonical_data.get("payment_terms"),
+                status=str(canonical_data.get("status") or "active"),
                 schema_version=CANONICAL_SCHEMA_VERSION,
                 provenance=provenance,
+                extensions=extensions,
+                unknown_fields=unknown_fields,
             )
-            db.add(v)
-            db.flush()
+            try:
+                with db.begin_nested():
+                    db.add(new_vendor)
+                    db.flush()
+                v = new_vendor
+            except IntegrityError:
+                v = db.execute(
+                    select(Vendor).where(
+                        Vendor.organization_id == org_id,
+                        func.upper(func.trim(Vendor.vendor_code)) == norm_vcode,
+                    )
+                ).scalar_one_or_none()
+                if v is None:
+                    raise
+                applied = _apply_owned_fields(
+                    db,
+                    org_id=org_id,
+                    entity_type="vendor",
+                    obj=v,
+                    event=event,
+                    updates={
+                        "name": canonical_data.get("name"),
+                        "contact_email": canonical_data.get("contact_email"),
+                        "phone": canonical_data.get("phone"),
+                        "address": canonical_data.get("address"),
+                        "currency": canonical_data.get("currency"),
+                        "payment_terms": canonical_data.get("payment_terms"),
+                        "status": canonical_data.get("status"),
+                    },
+                )
+                if applied:
+                    v.provenance = provenance
+        else:
+            applied = _apply_owned_fields(
+                db,
+                org_id=org_id,
+                entity_type="vendor",
+                obj=v,
+                event=event,
+                updates={
+                    "name": canonical_data.get("name"),
+                    "contact_email": canonical_data.get("contact_email"),
+                    "phone": canonical_data.get("phone"),
+                    "address": canonical_data.get("address"),
+                    "currency": canonical_data.get("currency"),
+                    "payment_terms": canonical_data.get("payment_terms"),
+                    "status": canonical_data.get("status"),
+                },
+            )
+            if applied:
+                v.provenance = provenance
         entity_id = v.id
+
+    elif entity_type == "purchase_order_reference":
+        po_num = str(canonical_data.get("po_number") or event.external_record_id)
+        unresolved_po: dict[str, Any] = dict(unknown_fields)
+        vendor_id: uuid.UUID | None = None
+        v_ext = canonical_data.get("vendor_ext_id")
+        if v_ext:
+            v_link = db.execute(
+                select(ExternalRecordLink).where(
+                    ExternalRecordLink.organization_id == org_id,
+                    ExternalRecordLink.connection_id == event.connection_id,
+                    ExternalRecordLink.canonical_entity_type == "vendor",
+                    ExternalRecordLink.external_record_id == str(v_ext),
+                )
+            ).scalar_one_or_none()
+            if v_link is not None:
+                vendor_id = v_link.canonical_entity_id
+            else:
+                v_match = db.execute(
+                    select(Vendor).where(Vendor.organization_id == org_id, Vendor.vendor_code == str(v_ext))
+                ).scalar_one_or_none()
+                if v_match is not None:
+                    vendor_id = v_match.id
+                else:
+                    unresolved_po["unresolved_vendor_ext_id"] = str(v_ext)
+
+        po = db.execute(
+            select(PurchaseOrderReference).where(
+                PurchaseOrderReference.organization_id == org_id,
+                PurchaseOrderReference.po_number == po_num,
+            )
+        ).scalar_one_or_none()
+        exp_del = _parse_iso_dt(canonical_data.get("expected_delivery_at"))
+        tot_amt = canonical_data.get("total_amount")
+        if po is None:
+            po = PurchaseOrderReference(
+                organization_id=org_id,
+                vendor_id=vendor_id,
+                po_number=po_num,
+                external_po_id=canonical_data.get("external_po_id") or event.external_record_id,
+                status=str(canonical_data.get("status") or "submitted"),
+                currency=canonical_data.get("currency"),
+                total_amount=Decimal(str(tot_amt)) if tot_amt is not None else None,
+                approval_status=canonical_data.get("approval_status"),
+                expected_delivery_at=exp_del,
+                company_code=canonical_data.get("company_code"),
+                schema_version=CANONICAL_SCHEMA_VERSION,
+                provenance=provenance,
+                extensions=extensions,
+                unknown_fields=unresolved_po,
+            )
+            db.add(po)
+            db.flush()
+        else:
+            applied = _apply_owned_fields(
+                db,
+                org_id=org_id,
+                entity_type="purchase_order_reference",
+                obj=po,
+                event=event,
+                updates={
+                    "external_po_id": canonical_data.get("external_po_id"),
+                    "status": canonical_data.get("status"),
+                    "currency": canonical_data.get("currency"),
+                    "total_amount": tot_amt,
+                    "approval_status": canonical_data.get("approval_status"),
+                    "company_code": canonical_data.get("company_code"),
+                },
+                numeric_fields=frozenset({"total_amount"}),
+            )
+            if vendor_id is not None and po.vendor_id is None:
+                po.vendor_id = vendor_id
+                applied = True
+            if applied:
+                po.provenance = provenance
+                po.unknown_fields = {**po.unknown_fields, **unresolved_po}
+        entity_id = po.id
+
+    elif entity_type == "purchase_order_line":
+        po_id: uuid.UUID | None = None
+        po_ext = canonical_data.get("purchase_order_ext_id")
+        po_num = canonical_data.get("po_number")
+        if po_ext:
+            po_link = db.execute(
+                select(ExternalRecordLink).where(
+                    ExternalRecordLink.organization_id == org_id,
+                    ExternalRecordLink.connection_id == event.connection_id,
+                    ExternalRecordLink.canonical_entity_type == "purchase_order_reference",
+                    ExternalRecordLink.external_record_id == str(po_ext),
+                )
+            ).scalar_one_or_none()
+            if po_link is not None:
+                po_id = po_link.canonical_entity_id
+        if po_id is None and po_num:
+            po_row = db.execute(
+                select(PurchaseOrderReference).where(
+                    PurchaseOrderReference.organization_id == org_id,
+                    PurchaseOrderReference.po_number == str(po_num),
+                )
+            ).scalar_one_or_none()
+            if po_row is not None:
+                po_id = po_row.id
+        if po_id is None:
+            raise RCHError(
+                status_code=422,
+                error_category="validation_error",
+                code="unresolved_parent_purchase_order",
+                message="Cannot materialize purchase_order_line: parent PurchaseOrderReference could not be resolved.",
+            )
+
+        unresolved_pol: dict[str, Any] = dict(unknown_fields)
+        prod_id: uuid.UUID | None = None
+        sku = canonical_data.get("sku")
+        if sku:
+            prod = db.execute(
+                select(Product).where(Product.organization_id == org_id, Product.sku == str(sku))
+            ).scalar_one_or_none()
+            if prod is not None:
+                prod_id = prod.id
+            else:
+                unresolved_pol["unresolved_product_sku"] = str(sku)
+
+        qty = Decimal(str(canonical_data.get("quantity", 0)))
+        u_price = Decimal(str(canonical_data.get("unit_price", 0)))
+        l_total = (
+            Decimal(str(canonical_data["line_total"]))
+            if canonical_data.get("line_total") is not None
+            else qty * u_price
+        )
+        pol = db.get(PurchaseOrderLine, link.canonical_entity_id) if link else None
+        if pol is None:
+            pol = PurchaseOrderLine(
+                organization_id=org_id,
+                purchase_order_id=po_id,
+                product_id=prod_id,
+                sku=str(sku) if sku else None,
+                description=canonical_data.get("description"),
+                quantity=qty,
+                uom=canonical_data.get("uom"),
+                unit_price=u_price,
+                line_total=l_total,
+                schema_version=CANONICAL_SCHEMA_VERSION,
+                provenance=provenance,
+                extensions=extensions,
+                unknown_fields=unresolved_pol,
+            )
+            db.add(pol)
+            db.flush()
+        else:
+            applied = _apply_owned_fields(
+                db,
+                org_id=org_id,
+                entity_type="purchase_order_line",
+                obj=pol,
+                event=event,
+                updates={
+                    "description": canonical_data.get("description"),
+                    "quantity": qty,
+                    "uom": canonical_data.get("uom"),
+                    "unit_price": u_price,
+                    "line_total": l_total,
+                },
+                numeric_fields=frozenset({"quantity", "unit_price", "line_total"}),
+            )
+            if applied:
+                pol.provenance = provenance
+        entity_id = pol.id
+
+    elif entity_type == "goods_receipt":
+        rec_num = str(canonical_data.get("receipt_number") or event.external_record_id)
+        unresolved_gr: dict[str, Any] = dict(unknown_fields)
+        po_ref_id: uuid.UUID | None = None
+        po_ext = canonical_data.get("purchase_order_ext_id")
+        po_num = canonical_data.get("po_number")
+        if po_ext:
+            po_link = db.execute(
+                select(ExternalRecordLink).where(
+                    ExternalRecordLink.organization_id == org_id,
+                    ExternalRecordLink.connection_id == event.connection_id,
+                    ExternalRecordLink.canonical_entity_type == "purchase_order_reference",
+                    ExternalRecordLink.external_record_id == str(po_ext),
+                )
+            ).scalar_one_or_none()
+            if po_link is not None:
+                po_ref_id = po_link.canonical_entity_id
+            else:
+                unresolved_gr["unresolved_purchase_order_ext_id"] = str(po_ext)
+        if po_ref_id is None and po_num:
+            po_row = db.execute(
+                select(PurchaseOrderReference).where(
+                    PurchaseOrderReference.organization_id == org_id,
+                    PurchaseOrderReference.po_number == str(po_num),
+                )
+            ).scalar_one_or_none()
+            if po_row is not None:
+                po_ref_id = po_row.id
+            else:
+                unresolved_gr["unresolved_po_number"] = str(po_num)
+
+        loc_id: uuid.UUID | None = None
+        loc_code = canonical_data.get("location_code")
+        if loc_code:
+            loc_row = db.execute(
+                select(InventoryLocation).where(
+                    InventoryLocation.organization_id == org_id,
+                    InventoryLocation.code == str(loc_code),
+                )
+            ).scalar_one_or_none()
+            if loc_row is not None:
+                loc_id = loc_row.id
+            else:
+                unresolved_gr["unresolved_location_code"] = str(loc_code)
+
+        rec_dt = _parse_iso_dt(canonical_data.get("received_at")) or utcnow()
+        gr = db.execute(
+            select(GoodsReceipt).where(
+                GoodsReceipt.organization_id == org_id,
+                GoodsReceipt.receipt_number == rec_num,
+            )
+        ).scalar_one_or_none()
+        if gr is None:
+            gr = GoodsReceipt(
+                organization_id=org_id,
+                purchase_order_reference_id=po_ref_id,
+                location_id=loc_id,
+                receipt_number=rec_num,
+                external_receipt_id=canonical_data.get("external_receipt_id") or event.external_record_id,
+                status=str(canonical_data.get("status") or "received"),
+                received_at=rec_dt,
+                company_code=canonical_data.get("company_code"),
+                notes=canonical_data.get("notes"),
+                schema_version=CANONICAL_SCHEMA_VERSION,
+                provenance=provenance,
+                extensions=extensions,
+                unknown_fields=unresolved_gr,
+            )
+            db.add(gr)
+            db.flush()
+        else:
+            applied = _apply_owned_fields(
+                db,
+                org_id=org_id,
+                entity_type="goods_receipt",
+                obj=gr,
+                event=event,
+                updates={
+                    "status": canonical_data.get("status"),
+                    "company_code": canonical_data.get("company_code"),
+                    "notes": canonical_data.get("notes"),
+                },
+            )
+            if po_ref_id is not None and gr.purchase_order_reference_id is None:
+                gr.purchase_order_reference_id = po_ref_id
+                applied = True
+            if loc_id is not None and gr.location_id is None:
+                gr.location_id = loc_id
+                applied = True
+            if applied:
+                gr.provenance = provenance
+                gr.unknown_fields = {**gr.unknown_fields, **unresolved_gr}
+        entity_id = gr.id
+
+    elif entity_type == "goods_receipt_line":
+        gr_id: uuid.UUID | None = None
+        gr_ext = canonical_data.get("goods_receipt_ext_id")
+        rec_num = canonical_data.get("receipt_number")
+        if gr_ext:
+            gr_link = db.execute(
+                select(ExternalRecordLink).where(
+                    ExternalRecordLink.organization_id == org_id,
+                    ExternalRecordLink.connection_id == event.connection_id,
+                    ExternalRecordLink.canonical_entity_type == "goods_receipt",
+                    ExternalRecordLink.external_record_id == str(gr_ext),
+                )
+            ).scalar_one_or_none()
+            if gr_link is not None:
+                gr_id = gr_link.canonical_entity_id
+        if gr_id is None and rec_num:
+            gr_row = db.execute(
+                select(GoodsReceipt).where(
+                    GoodsReceipt.organization_id == org_id,
+                    GoodsReceipt.receipt_number == str(rec_num),
+                )
+            ).scalar_one_or_none()
+            if gr_row is not None:
+                gr_id = gr_row.id
+        if gr_id is None:
+            raise RCHError(
+                status_code=422,
+                error_category="validation_error",
+                code="unresolved_parent_goods_receipt",
+                message="Cannot materialize goods_receipt_line: parent GoodsReceipt could not be resolved.",
+            )
+
+        unresolved_grl: dict[str, Any] = dict(unknown_fields)
+        pol_id: uuid.UUID | None = None
+        pol_ext = canonical_data.get("purchase_order_line_ext_id")
+        if pol_ext:
+            pol_link = db.execute(
+                select(ExternalRecordLink).where(
+                    ExternalRecordLink.organization_id == org_id,
+                    ExternalRecordLink.connection_id == event.connection_id,
+                    ExternalRecordLink.canonical_entity_type == "purchase_order_line",
+                    ExternalRecordLink.external_record_id == str(pol_ext),
+                )
+            ).scalar_one_or_none()
+            if pol_link is not None:
+                pol_id = pol_link.canonical_entity_id
+            else:
+                unresolved_grl["unresolved_purchase_order_line_ext_id"] = str(pol_ext)
+
+        prod_id = None
+        sku = canonical_data.get("sku")
+        if sku:
+            prod = db.execute(
+                select(Product).where(Product.organization_id == org_id, Product.sku == str(sku))
+            ).scalar_one_or_none()
+            if prod is not None:
+                prod_id = prod.id
+            else:
+                unresolved_grl["unresolved_product_sku"] = str(sku)
+
+        rec_qty = Decimal(str(canonical_data.get("received_quantity", 0)))
+        acc_qty = (
+            Decimal(str(canonical_data["accepted_quantity"]))
+            if canonical_data.get("accepted_quantity") is not None
+            else None
+        )
+        rej_qty = (
+            Decimal(str(canonical_data["rejected_quantity"]))
+            if canonical_data.get("rejected_quantity") is not None
+            else None
+        )
+        grl = db.get(GoodsReceiptLine, link.canonical_entity_id) if link else None
+        if grl is None:
+            grl = GoodsReceiptLine(
+                organization_id=org_id,
+                goods_receipt_id=gr_id,
+                purchase_order_line_id=pol_id,
+                product_id=prod_id,
+                sku=str(sku) if sku else None,
+                received_quantity=rec_qty,
+                accepted_quantity=acc_qty,
+                rejected_quantity=rej_qty,
+                uom=canonical_data.get("uom"),
+                schema_version=CANONICAL_SCHEMA_VERSION,
+                provenance=provenance,
+                extensions=extensions,
+                unknown_fields=unresolved_grl,
+            )
+            db.add(grl)
+            db.flush()
+        else:
+            applied = _apply_owned_fields(
+                db,
+                org_id=org_id,
+                entity_type="goods_receipt_line",
+                obj=grl,
+                event=event,
+                updates={
+                    "received_quantity": rec_qty,
+                    "accepted_quantity": acc_qty,
+                    "rejected_quantity": rej_qty,
+                    "uom": canonical_data.get("uom"),
+                },
+                numeric_fields=frozenset({"received_quantity", "accepted_quantity", "rejected_quantity"}),
+            )
+            if applied:
+                grl.provenance = provenance
+        entity_id = grl.id
     else:
         raise RCHError(
             status_code=400,
@@ -466,24 +1356,40 @@ def _upsert_canonical_from_mapped(
         )
 
     if link is None:
-        db.add(
-            ExternalRecordLink(
-                organization_id=org_id,
-                connection_id=event.connection_id,
-                canonical_entity_type=entity_type,
-                canonical_entity_id=entity_id,
-                external_resource=event.external_resource,
-                external_record_id=event.external_record_id,
-                last_synced_hash=event.payload_hash,
-                last_synced_at=utcnow(),
-            )
+        new_link = ExternalRecordLink(
+            organization_id=org_id,
+            connection_id=event.connection_id,
+            canonical_entity_type=entity_type,
+            canonical_entity_id=entity_id,
+            external_resource=event.external_resource,
+            external_record_id=event.external_record_id,
+            last_synced_hash=event.payload_hash,
+            last_synced_at=utcnow(),
         )
+        try:
+            with db.begin_nested():
+                db.add(new_link)
+                db.flush()
+        except IntegrityError:
+            existing_link = db.execute(
+                select(ExternalRecordLink).where(
+                    ExternalRecordLink.organization_id == org_id,
+                    ExternalRecordLink.connection_id == event.connection_id,
+                    ExternalRecordLink.external_resource == event.external_resource,
+                    ExternalRecordLink.external_record_id == event.external_record_id,
+                )
+            ).scalar_one_or_none()
+            if existing_link is None:
+                raise
+            existing_link.canonical_entity_id = entity_id
+            existing_link.last_synced_hash = event.payload_hash
+            existing_link.last_synced_at = utcnow()
     else:
         link.canonical_entity_id = entity_id
         link.last_synced_hash = event.payload_hash
         link.last_synced_at = utcnow()
     db.flush()
-    return entity_id
+    return _UpsertResult(entity_id=entity_id)
 
 
 def process_sync_event(
@@ -505,7 +1411,7 @@ def process_sync_event(
     if event is None:
         raise NotFoundError("SyncEvent", sync_event_id)
 
-    if event.status in ("processed", "loop_prevented"):
+    if event.status in ("processed", "loop_prevented", "awaiting_review"):
         return _event_to_resp(event)
 
     # 1. Sync loop prevention (echo marker or identical hash already synced)
@@ -604,23 +1510,74 @@ def process_sync_event(
             )
         ).scalar_one_or_none()
 
+        upsert_res: _UpsertResult | None = None
         if existing_idem is None:
-            entity_id = _upsert_canonical_from_mapped(
-                db,
-                event=event,
-                canonical_data=canonical_data,
-                unknown_fields=unknown_fields,
-            )
-            db.add(
-                IdempotencyRecord(
-                    organization_id=organization_id,
-                    scope=idem_scope,
-                    idempotency_key=idem_key,
-                    status="completed",
-                    request_hash=event.payload_hash,
-                    response_payload={"canonical_entity_id": str(entity_id)},
+            with db.begin_nested():
+                upsert_res = _upsert_canonical_from_mapped(
+                    db,
+                    event=event,
+                    canonical_data=canonical_data,
+                    unknown_fields=unknown_fields,
                 )
+                if upsert_res.entity_id is not None:
+                    db.add(
+                        IdempotencyRecord(
+                            organization_id=organization_id,
+                            scope=idem_scope,
+                            idempotency_key=idem_key,
+                            status="completed",
+                            request_hash=event.payload_hash,
+                            response_payload={"canonical_entity_id": str(upsert_res.entity_id)},
+                        )
+                    )
+                else:
+                    res_meta = upsert_res.resolution
+                    db.add(
+                        IdempotencyRecord(
+                            organization_id=organization_id,
+                            scope=idem_scope,
+                            idempotency_key=idem_key,
+                            status="awaiting_review",
+                            request_hash=event.payload_hash,
+                            response_payload={
+                                "status": "awaiting_review",
+                                "outcome": res_meta.outcome if res_meta else "deferred",
+                                "ambiguity_id": str(res_meta.ambiguity_id) if res_meta and res_meta.ambiguity_id else None,
+                            },
+                        )
+                    )
+
+        if upsert_res is not None and upsert_res.entity_id is None:
+            res_meta = upsert_res.resolution
+            event.status = "awaiting_review"
+            event.processed_at = None
+            event.next_retry_at = None
+            event.last_error_category = "identity_ambiguity"
+            event.last_error_message = (
+                f"Identity resolution {res_meta.outcome}: {res_meta.match_reason}"
+                if res_meta
+                else "Identity resolution deferred for manual review."
             )
+            record_audit_event(
+                db,
+                organization_id=organization_id,
+                actor_user_id=actor_user_id,
+                connection_id=event.connection_id,
+                sync_run_id=event.sync_run_id,
+                event_id=event.id,
+                correlation_id=event.correlation_id,
+                operation="sync.event.awaiting_review",
+                result="deferred",
+                message=f"Sync event deferred for manual identity review ({event.external_resource}:{event.external_record_id}).",
+                details={
+                    "outcome": res_meta.outcome if res_meta else "deferred",
+                    "match_reason": res_meta.match_reason if res_meta else None,
+                    "ambiguity_id": str(res_meta.ambiguity_id) if res_meta and res_meta.ambiguity_id else None,
+                },
+            )
+            db.commit()
+            db.refresh(event)
+            return _event_to_resp(event)
 
         event.status = "processed"
         event.processed_at = utcnow()
@@ -945,6 +1902,8 @@ def trigger_sync_run(
                 )
                 if res.status in ("processed", "loop_prevented"):
                     run.events_processed += 1
+                elif res.status == "awaiting_review":
+                    pass
                 elif res.status == "dead_lettered":
                     run.events_dead_lettered += 1
                     run.events_failed += 1

@@ -60,6 +60,8 @@ class EndpointResourceDefinition(BaseModel):
     request_schema: dict[str, Any] = Field(default_factory=dict)
     response_schema: dict[str, Any] = Field(default_factory=dict)
     pagination_override: dict[str, Any] | None = None
+    default_query_params: dict[str, Any] = Field(default_factory=dict)
+    extra: dict[str, Any] = Field(default_factory=dict)
 
 
 class PaginationRules(BaseModel):
@@ -145,3 +147,55 @@ class ExecuteRequestResponse(BaseModel):
     data: Any
     headers_redacted: dict[str, str]
     correlation_id: str
+
+
+class ProviderAdapterSummaryResponse(BaseModel):
+    adapter_key: str
+    provider_name: str
+    product_name: str
+    system_category: str
+    supported_versions: list[str]
+    adapter_version: str
+    is_test_provider: bool
+    implementation_stage: str
+    description: str
+    supported_auth_methods: list[str]
+    required_config_fields: list[dict[str, Any]]
+    optional_config_fields: list[dict[str, Any]]
+    required_credential_fields_by_auth: dict[str, list[str]]
+    required_scopes_or_permissions: list[str]
+    supported_read_operations: list[str]
+    supported_write_operations: list[str]
+    resources: list[dict[str, Any]]
+    pagination_strategies: list[str]
+    default_pagination_rules: dict[str, Any]
+    supports_webhooks: bool
+    webhook_signature_header: str | None
+    supports_polling: bool
+    supports_token_refresh: bool
+    supports_remote_revocation: bool
+    health_probe_path: str
+    known_restrictions: list[str]
+    manifest_template: dict[str, Any]
+
+
+class ValidateAdapterConfigRequest(BaseModel):
+    base_url: str = Field(min_length=8, max_length=1024)
+    auth_method: str = Field(min_length=2, max_length=64)
+    extra_config: dict[str, Any] = Field(default_factory=dict)
+    credential_payload: dict[str, Any] | None = None
+    resolve_dns: bool = False
+
+
+class ValidateAdapterConfigResponse(BaseModel):
+    adapter_key: str
+    configuration_valid: bool
+    credentials_valid: bool | None = None
+    overall_valid: bool
+    normalized_base_url: str | None = None
+    configuration_errors: list[str] = Field(default_factory=list)
+    configuration_warnings: list[str] = Field(default_factory=list)
+    credential_errors: list[str] = Field(default_factory=list)
+    credential_warnings: list[str] = Field(default_factory=list)
+    sanitized_extra_config: dict[str, Any] = Field(default_factory=dict)
+    redacted_credential_summary: dict[str, Any] | None = None

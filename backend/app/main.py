@@ -24,6 +24,7 @@ from app.modules.connector_registry.router import router as connector_registry_r
 from app.modules.governance.router import router as governance_router
 from app.modules.identity.models import Membership, Organization
 from app.modules.identity.router import router as identity_router
+from app.modules.identity_resolution.router import router as identity_resolution_router
 from app.modules.integration_engine.models import IntegrationConnection
 from app.modules.integration_engine.router import router as integration_engine_router
 from app.modules.mapping_engine.router import router as mapping_engine_router
@@ -191,6 +192,7 @@ def create_app() -> FastAPI:
     app.include_router(auth_manager_router)
     app.include_router(capability_discovery_router)
     app.include_router(canonical_model_router)
+    app.include_router(identity_resolution_router)
     app.include_router(governance_router)
     app.include_router(mapping_engine_router)
     app.include_router(sync_engine_router)

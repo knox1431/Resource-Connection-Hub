@@ -7,6 +7,25 @@ import {
   RchApiError,
   apiRequest,
 } from "@/lib/api";
+import {
+  AlertBanner,
+  Button,
+  EmptyState,
+  LoadingState,
+  PageHeader,
+  SectionCard,
+  StatusBadge,
+  TableWrap,
+  statusTone,
+} from "@/components/ui";
+
+interface DryRunResult {
+  valid?: boolean;
+  canonical_output?: Record<string, unknown>;
+  errors?: string[];
+  unknown_source_fields?: string[];
+  [key: string]: unknown;
+}
 
 export default function FieldMappingPage() {
   const [connections, setConnections] = useState<ConnectionItem[]>([]);
@@ -14,14 +33,33 @@ export default function FieldMappingPage() {
   const [connectionId, setConnectionId] = useState("");
   const [externalResource, setExternalResource] = useState("customers");
   const [canonicalEntity, setCanonicalEntity] = useState("customer");
-  const [origin, setOrigin] = useState<"manual" | "assisted_suggestion">("manual");
+  const [origin, setOrigin] = useState<"manual" | "assisted_suggestion">(
+    "manual"
+  );
   const [rulesJson, setRulesJson] = useState(
     JSON.stringify(
       [
-        { source_field: "ext_id", target_field: "customer_code", transform: "trim" },
-        { source_field: "company_name", target_field: "name", transform: "trim" },
-        { source_field: "contact_email", target_field: "email", transform: "lower" },
-        { source_field: "currency_code", target_field: "currency", default_value: "USD", transform: "upper" },
+        {
+          source_field: "ext_id",
+          target_field: "customer_code",
+          transform: "trim",
+        },
+        {
+          source_field: "company_name",
+          target_field: "name",
+          transform: "trim",
+        },
+        {
+          source_field: "contact_email",
+          target_field: "email",
+          transform: "lower",
+        },
+        {
+          source_field: "currency_code",
+          target_field: "currency",
+          default_value: "USD",
+          transform: "upper",
+        },
       ],
       null,
       2
@@ -38,11 +76,19 @@ export default function FieldMappingPage() {
       2
     )
   );
-  const [testOutput, setTestOutput] = useState<string | null>(null);
+  const [testResult, setTestResult] = useState<DryRunResult | null>(null);
+  const [testedMappingLabel, setTestedMappingLabel] = useState<string | null>(
+    null
+  );
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [suggesting, setSuggesting] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
 
   async function loadAll() {
+    setLoading(true);
     setError(null);
     try {
       const [cData, mData] = await Promise.all([
@@ -55,7 +101,11 @@ export default function FieldMappingPage() {
         setConnectionId(cData[0].id);
       }
     } catch (err) {
-      setError(err instanceof RchApiError ? err.message : "Failed to load mappings.");
+      setError(
+        err instanceof RchApiError ? err.message : "Failed to load mappings."
+      );
+    } finally {
+      setLoading(false);
     }
   }
 
@@ -67,6 +117,7 @@ export default function FieldMappingPage() {
     if (!connectionId) return;
     setError(null);
     setNotice(null);
+    setSuggesting(true);
     try {
       const res = await apiRequest<{
         suggested_rules: Array<Record<string, unknown>>;
@@ -90,7 +141,11 @@ export default function FieldMappingPage() {
         }`
       );
     } catch (err) {
-      setError(err instanceof RchApiError ? err.message : "Suggestion failed.");
+      setError(
+        err instanceof RchApiError ? err.message : "Suggestion failed."
+      );
+    } finally {
+      setSuggesting(false);
     }
   }
 
@@ -105,6 +160,7 @@ export default function FieldMappingPage() {
       setError("Mapping rules JSON is invalid.");
       return;
     }
+    setCreating(true);
     try {
       const created = await apiRequest<FieldMappingItem>("/api/v1/mappings", {
         method: "POST",
@@ -121,7 +177,11 @@ export default function FieldMappingPage() {
       );
       await loadAll();
     } catch (err) {
-      setError(err instanceof RchApiError ? err.message : "Failed to save mapping.");
+      setError(
+        err instanceof RchApiError ? err.message : "Failed to save mapping."
+      );
+    } finally {
+      setCreating(false);
     }
   }
 
@@ -131,12 +191,19 @@ export default function FieldMappingPage() {
   ) {
     setError(null);
     setNotice(null);
+    const key = `${mappingId}:${action}`;
+    setBusyAction(key);
     try {
       const res = await apiRequest<FieldMappingItem>(
         `/api/v1/mappings/${mappingId}/${action}`,
-        { method: "POST", body: action === "review" ? { notes: "Reviewed in UI" } : undefined }
+        {
+          method: "POST",
+          body: action === "review" ? { notes: "Reviewed in UI" } : undefined,
+        }
       );
-      setNotice(`Mapping v${res.version}: ${action} succeeded (status=${res.status}).`);
+      setNotice(
+        `Mapping v${res.version}: ${action} succeeded (status=${res.status}).`
+      );
       await loadAll();
     } catch (err) {
       setError(
@@ -144,12 +211,14 @@ export default function FieldMappingPage() {
           ? `${err.message}${err.remediation ? ` — ${err.remediation}` : ""}`
           : `Failed to ${action} mapping.`
       );
+    } finally {
+      setBusyAction(null);
     }
   }
 
-  async function handleDryRun(mappingId: string) {
+  async function handleDryRun(mapping: FieldMappingItem) {
     setError(null);
-    setTestOutput(null);
+    setTestResult(null);
     let parsedSample: unknown;
     try {
       parsedSample = JSON.parse(samplePayloadJson);
@@ -157,181 +226,292 @@ export default function FieldMappingPage() {
       setError("Sample payload JSON is invalid.");
       return;
     }
+    const key = `${mapping.id}:test`;
+    setBusyAction(key);
     try {
-      const res = await apiRequest(`/api/v1/mappings/${mappingId}/test`, {
-        method: "POST",
-        body: { sample_payload: parsedSample },
-      });
-      setTestOutput(JSON.stringify(res, null, 2));
+      const res = await apiRequest<DryRunResult>(
+        `/api/v1/mappings/${mapping.id}/test`,
+        {
+          method: "POST",
+          body: { sample_payload: parsedSample },
+        }
+      );
+      setTestResult(res);
+      setTestedMappingLabel(
+        `${mapping.external_resource} → ${mapping.canonical_entity_type} (v${mapping.version})`
+      );
     } catch (err) {
-      setError(err instanceof RchApiError ? err.message : "Dry-run test failed.");
+      setError(
+        err instanceof RchApiError ? err.message : "Dry-run test failed."
+      );
+    } finally {
+      setBusyAction(null);
     }
   }
 
   return (
     <div>
-      <h1 style={{ marginTop: 0 }}>Field mapping</h1>
-      <p style={{ color: "var(--muted)" }}>
-        Versioned manual and assisted field mappings with type validation, explicit
-        transforms, dry-run execution, and mandatory review for high-impact entities.
-      </p>
+      <PageHeader
+        title="Field mapping"
+        subtitle="Manage versioned source-to-canonical mappings with type validation, explicit transforms, dry-run testing, and mandatory review for high-impact entities."
+        actions={
+          <Button variant="secondary" loading={loading} onClick={loadAll}>
+            Refresh
+          </Button>
+        }
+      />
 
-      {error && <div className="error-box">{error}</div>}
+      {error && (
+        <AlertBanner
+          tone="error"
+          title="Mapping error"
+          message={error}
+          onDismiss={() => setError(null)}
+        />
+      )}
       {notice && (
-        <div className="card" style={{ borderColor: "var(--ok)" }}>
-          {notice}
-        </div>
+        <AlertBanner
+          tone="success"
+          message={notice}
+          onDismiss={() => setNotice(null)}
+        />
       )}
 
-      <div className="card">
-        <h2 style={{ marginTop: 0, fontSize: 16 }}>
-          Field Mapping Versions ({mappings.length})
-        </h2>
-        {mappings.length === 0 ? (
-          <div style={{ color: "var(--muted)" }}>No field mappings created yet.</div>
+      <SectionCard
+        title="Field Mapping Versions"
+        count={mappings.length}
+        subtitle="Dry-run any mapping against the sample payload below, approve required reviews, and activate validated versions."
+      >
+        {loading && mappings.length === 0 ? (
+          <LoadingState label="Loading field mappings..." />
+        ) : mappings.length === 0 ? (
+          <EmptyState
+            title="No field mappings created yet"
+            description="Configure a source-to-canonical mapping version below, or generate assisted suggestions from discovered schemas."
+          />
         ) : (
-          <table className="table">
-            <thead>
-              <tr>
-                <th>Mapping</th>
-                <th>Origin & Impact</th>
-                <th>Validation & Review</th>
-                <th>Status</th>
-                <th>Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {mappings.map((m) => (
-                <tr key={m.id}>
-                  <td className="mono">
-                    {m.external_resource} -&gt; {m.canonical_entity_type} (v{m.version})
-                  </td>
-                  <td>
-                    <span className="badge">{m.origin}</span>{" "}
-                    {m.is_high_impact && (
-                      <span className="badge badge-warn">HIGH IMPACT</span>
-                    )}
-                  </td>
-                  <td>
-                    {m.is_valid ? (
-                      <span className="badge badge-ok">valid</span>
-                    ) : (
-                      <span className="badge badge-danger">
-                        invalid: {m.validation_errors.join("; ")}
-                      </span>
-                    )}{" "}
-                    {m.requires_review && (
-                      <span
-                        className={`badge ${
-                          m.reviewed_by_user_id ? "badge-ok" : "badge-warn"
-                        }`}
-                      >
-                        {m.reviewed_by_user_id ? "reviewed" : "review required"}
-                      </span>
-                    )}
-                  </td>
-                  <td>
-                    <span
-                      className={`badge ${m.status === "active" ? "badge-ok" : ""}`}
-                    >
-                      {m.status}
-                    </span>
-                  </td>
-                  <td style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                    <button
-                      className="btn btn-secondary"
-                      onClick={() => handleDryRun(m.id)}
-                    >
-                      Test Dry-Run
-                    </button>
-                    {m.requires_review && !m.reviewed_by_user_id && m.is_valid && (
-                      <button
-                        className="btn btn-secondary"
-                        onClick={() => handleAction(m.id, "review")}
-                      >
-                        Approve Review
-                      </button>
-                    )}
-                    {m.status !== "active" && m.is_valid && (
-                      <button
-                        className="btn"
-                        onClick={() => handleAction(m.id, "activate")}
-                      >
-                        Activate
-                      </button>
-                    )}
-                    {m.status === "active" && (
-                      <button
-                        className="btn btn-secondary"
-                        onClick={() => handleAction(m.id, "deactivate")}
-                      >
-                        Deactivate
-                      </button>
-                    )}
-                  </td>
+          <TableWrap>
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>Source &rarr; Canonical</th>
+                  <th>Origin &amp; Impact</th>
+                  <th>Validation &amp; Review</th>
+                  <th>Status</th>
+                  <th>Actions</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {mappings.map((m) => (
+                  <tr key={m.id}>
+                    <td>
+                      <div className="mono cell-primary">
+                        {m.external_resource} &rarr; {m.canonical_entity_type}
+                      </div>
+                      <div className="mono cell-muted" style={{ marginTop: 2 }}>
+                        version v{m.version} &middot; {m.rules.length} rule
+                        {m.rules.length === 1 ? "" : "s"}
+                      </div>
+                    </td>
+                    <td>
+                      <div className="row" style={{ gap: 4 }}>
+                        <StatusBadge
+                          tone={
+                            m.origin === "assisted_suggestion"
+                              ? "info"
+                              : "neutral"
+                          }
+                        >
+                          {m.origin}
+                        </StatusBadge>
+                        {m.is_high_impact && (
+                          <StatusBadge tone="warn">HIGH IMPACT</StatusBadge>
+                        )}
+                      </div>
+                    </td>
+                    <td className="cell-wrap">
+                      <div className="row" style={{ gap: 4 }}>
+                        {m.is_valid ? (
+                          <StatusBadge tone="ok">valid</StatusBadge>
+                        ) : (
+                          <StatusBadge tone="danger">
+                            invalid: {m.validation_errors.join("; ")}
+                          </StatusBadge>
+                        )}
+                        {m.requires_review && (
+                          <StatusBadge
+                            tone={m.reviewed_by_user_id ? "ok" : "warn"}
+                          >
+                            {m.reviewed_by_user_id
+                              ? "reviewed"
+                              : "review required"}
+                          </StatusBadge>
+                        )}
+                      </div>
+                    </td>
+                    <td>
+                      <StatusBadge tone={statusTone(m.status)} dot>
+                        {m.status}
+                      </StatusBadge>
+                    </td>
+                    <td>
+                      <div className="row" style={{ gap: 6 }}>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          loading={busyAction === `${m.id}:test`}
+                          onClick={() => handleDryRun(m)}
+                        >
+                          Test Dry-Run
+                        </Button>
+                        {m.requires_review &&
+                          !m.reviewed_by_user_id &&
+                          m.is_valid && (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              loading={busyAction === `${m.id}:review`}
+                              onClick={() => handleAction(m.id, "review")}
+                            >
+                              Approve Review
+                            </Button>
+                          )}
+                        {m.status !== "active" && m.is_valid && (
+                          <Button
+                            size="sm"
+                            loading={busyAction === `${m.id}:activate`}
+                            onClick={() => handleAction(m.id, "activate")}
+                          >
+                            Activate
+                          </Button>
+                        )}
+                        {m.status === "active" && (
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            loading={busyAction === `${m.id}:deactivate`}
+                            onClick={() => handleAction(m.id, "deactivate")}
+                          >
+                            Deactivate
+                          </Button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </TableWrap>
         )}
-      </div>
+      </SectionCard>
 
       <div className="grid grid-2">
-        <div className="card">
-          <h2 style={{ marginTop: 0, fontSize: 16 }}>Create Mapping Version</h2>
-          <form onSubmit={handleCreateMapping} style={{ display: "grid", gap: 10 }}>
+        <section className="card" style={{ marginBottom: 0 }}>
+          <div className="card-header">
             <div>
-              <label className="label">Connection</label>
+              <h2 className="section-title">Create Mapping Version</h2>
+              <p className="section-subtitle">
+                Define explicit source-to-target transformation rules or
+                generate suggestions from discovered metadata.
+              </p>
+            </div>
+            <StatusBadge
+              tone={origin === "assisted_suggestion" ? "info" : "neutral"}
+            >
+              {origin}
+            </StatusBadge>
+          </div>
+
+          <form onSubmit={handleCreateMapping} className="stack">
+            <div className="field">
+              <label className="label" htmlFor="map-conn">
+                Connection
+              </label>
               <select
+                id="map-conn"
                 className="select"
                 value={connectionId}
                 onChange={(e) => setConnectionId(e.target.value)}
               >
-                {connections.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name}
-                  </option>
-                ))}
+                {connections.length === 0 ? (
+                  <option value="">No connections available</option>
+                ) : (
+                  connections.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))
+                )}
               </select>
             </div>
+
             <div className="grid grid-2">
-              <div>
-                <label className="label">External Resource</label>
+              <div className="field">
+                <label className="label" htmlFor="map-resource">
+                  External Resource
+                </label>
                 <input
+                  id="map-resource"
                   className="input mono"
                   value={externalResource}
                   onChange={(e) => setExternalResource(e.target.value)}
                 />
               </div>
-              <div>
-                <label className="label">Canonical Entity</label>
+              <div className="field">
+                <label className="label" htmlFor="map-entity">
+                  Canonical Entity
+                </label>
                 <select
+                  id="map-entity"
                   className="select"
                   value={canonicalEntity}
                   onChange={(e) => setCanonicalEntity(e.target.value)}
                 >
                   <option value="customer">customer</option>
                   <option value="product">product</option>
-                  <option value="inventory_balance">inventory_balance (high impact)</option>
+                  <option value="inventory_balance">
+                    inventory_balance (high impact)
+                  </option>
                   <option value="sales_order">sales_order (high impact)</option>
                   <option value="vendor">vendor</option>
-                  <option value="purchase_request">purchase_request (high impact)</option>
+                  <option value="purchase_request">
+                    purchase_request (high impact)
+                  </option>
                 </select>
               </div>
             </div>
-            <div>
-              <button
+
+            <div
+              className="row"
+              style={{
+                justifyContent: "space-between",
+                padding: "10px 12px",
+                background: "var(--bg-surface-2)",
+                border: "1px solid var(--border-subtle)",
+                borderRadius: "var(--radius-md)",
+              }}
+            >
+              <span className="cell-muted">
+                Prefill rules from discovered connection metadata
+              </span>
+              <Button
                 type="button"
-                className="btn btn-secondary"
+                variant="secondary"
+                size="sm"
+                loading={suggesting}
                 onClick={handleSuggest}
                 disabled={!connectionId}
               >
-                Generate Assisted Suggestions from Discovered Schema
-              </button>
+                Generate Assisted Suggestions
+              </Button>
             </div>
-            <div>
-              <label className="label">Rules JSON (origin: {origin})</label>
+
+            <div className="field">
+              <label className="label" htmlFor="map-rules">
+                Transformation Rules JSON
+              </label>
               <textarea
+                id="map-rules"
                 className="textarea mono"
                 rows={10}
                 value={rulesJson}
@@ -341,37 +521,80 @@ export default function FieldMappingPage() {
                 }}
               />
             </div>
-            <button className="btn" type="submit" disabled={!connectionId}>
-              Save & Validate Mapping Version
-            </button>
-          </form>
-        </div>
 
-        <div className="card">
-          <h2 style={{ marginTop: 0, fontSize: 16 }}>Dry-Run Test Payload</h2>
-          <label className="label">Sample External Record JSON</label>
-          <textarea
-            className="textarea mono"
-            rows={8}
-            value={samplePayloadJson}
-            onChange={(e) => setSamplePayloadJson(e.target.value)}
-          />
-          {testOutput && (
-            <pre
-              className="mono"
-              style={{
-                marginTop: 12,
-                background: "var(--bg)",
-                padding: 12,
-                borderRadius: 6,
-                overflow: "auto",
-                maxHeight: 260,
-              }}
-            >
-              {testOutput}
-            </pre>
-          )}
-        </div>
+            <div className="form-footer">
+              <Button
+                type="submit"
+                loading={creating}
+                disabled={!connectionId}
+              >
+                Save &amp; Validate Mapping Version
+              </Button>
+            </div>
+          </form>
+        </section>
+
+        <section className="card" style={{ marginBottom: 0 }}>
+          <div className="card-header">
+            <div>
+              <h2 className="section-title">Dry-Run Validation</h2>
+              <p className="section-subtitle">
+                Provide a sample external record, then click Test Dry-Run on any
+                mapping version above.
+              </p>
+            </div>
+          </div>
+
+          <div className="stack">
+            <div className="field">
+              <label className="label" htmlFor="map-sample">
+                Sample External Record JSON
+              </label>
+              <textarea
+                id="map-sample"
+                className="textarea mono"
+                rows={8}
+                value={samplePayloadJson}
+                onChange={(e) => setSamplePayloadJson(e.target.value)}
+              />
+            </div>
+
+            {testResult ? (
+              <div className="stack-sm">
+                <div
+                  className="row"
+                  style={{ justifyContent: "space-between" }}
+                >
+                  <span className="label">
+                    Dry-Run Output
+                    {testedMappingLabel ? ` — ${testedMappingLabel}` : ""}
+                  </span>
+                  {typeof testResult.valid === "boolean" && (
+                    <StatusBadge tone={testResult.valid ? "ok" : "danger"} dot>
+                      {testResult.valid ? "Passed" : "Validation Failed"}
+                    </StatusBadge>
+                  )}
+                </div>
+                {Array.isArray(testResult.errors) &&
+                  testResult.errors.length > 0 && (
+                    <AlertBanner
+                      tone="error"
+                      title="Dry-run errors"
+                      message={testResult.errors.join("; ")}
+                    />
+                  )}
+                <pre className="code-block mono">
+                  {JSON.stringify(testResult, null, 2)}
+                </pre>
+              </div>
+            ) : (
+              <EmptyState
+                title="No dry-run result yet"
+                description="Click Test Dry-Run on any saved mapping version to inspect normalized canonical output and validation errors without writing data."
+              />
+            )}
+          </div>
+        </section>
       </div>
     </div>
   );

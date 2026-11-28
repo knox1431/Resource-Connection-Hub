@@ -13,12 +13,15 @@ from app.core.telemetry import get_correlation_id
 from app.modules.audit.service import record_audit_event
 from app.modules.canonical_model.models import (
     CANONICAL_SCHEMA_VERSION,
+    Contact,
     Customer,
     ExternalRecordLink,
     GoodsReceipt,
+    GoodsReceiptLine,
     InventoryBalance,
     InventoryLocation,
     Product,
+    PurchaseOrderLine,
     PurchaseOrderReference,
     PurchaseRequest,
     PurchaseRequestLine,
@@ -329,6 +332,7 @@ def create_sales_order(
 
 ENTITY_MODEL_MAP = {
     "customers": (Customer, "customer"),
+    "contacts": (Contact, "contact"),
     "products": (Product, "product"),
     "inventory-locations": (InventoryLocation, "inventory_location"),
     "inventory-balances": (InventoryBalance, "inventory_balance"),
@@ -338,7 +342,9 @@ ENTITY_MODEL_MAP = {
     "vendors": (Vendor, "vendor"),
     "purchase-requests": (PurchaseRequest, "purchase_request"),
     "purchase-order-references": (PurchaseOrderReference, "purchase_order_reference"),
+    "purchase-order-lines": (PurchaseOrderLine, "purchase_order_line"),
     "goods-receipts": (GoodsReceipt, "goods_receipt"),
+    "goods-receipt-lines": (GoodsReceiptLine, "goods_receipt_line"),
 }
 
 
