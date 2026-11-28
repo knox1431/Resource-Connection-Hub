@@ -11,6 +11,13 @@ from app.core.redaction import redact_data
 from app.core.security import TenantContext
 from app.modules.audit.service import record_audit_event
 from app.modules.connector_registry.models import ConnectorManifest
+from app.modules.integration_engine.adapters import (
+    ProviderAdapter,
+    evaluate_provider_readiness,
+    get_provider_adapter,
+    list_provider_adapters,
+    resolve_adapter_for_connector_key,
+)
 from app.modules.integration_engine.http_client import execute_outbound_operation
 from app.modules.integration_engine.models import IntegrationConnection, IntegrationDefinition
 from app.modules.integration_engine.openapi_importer import parse_and_validate_openapi
@@ -23,6 +30,9 @@ from app.modules.integration_engine.schemas import (
     ExecuteRequestResponse,
     ImportOpenAPIRequest,
     IntegrationDefinitionResponse,
+    ProviderAdapterSummaryResponse,
+    ValidateAdapterConfigRequest,
+    ValidateAdapterConfigResponse,
 )
 from app.modules.integration_engine.ssrf import validate_outbound_url
 
@@ -136,6 +146,27 @@ def create_connection(
         allow_test_provider_host=manifest.is_test_provider,
         resolve_dns=True,
     )
+
+    # Validate against formal provider adapter contract when connector_key matches a registered adapter
+    explicit_adapter = get_provider_adapter(manifest.connector_key)
+    if explicit_adapter is not None:
+        cfg_check = explicit_adapter.validate_configuration(
+            base_url=validated_url,
+            auth_method=payload.auth_method.value,
+            extra_config=payload.extra_config,
+            resolve_dns=False,
+        )
+        if not cfg_check.valid:
+            raise RCHError(
+                status_code=400,
+                error_category="validation_error",
+                code="adapter_configuration_invalid",
+                message="; ".join(cfg_check.errors),
+                details={
+                    "adapter_key": explicit_adapter.adapter_key(),
+                    "errors": cfg_check.errors,
+                },
+            )
 
     conn = IntegrationConnection(
         organization_id=ctx.organization_id,
@@ -428,6 +459,28 @@ def activate_definition(
     return _def_to_response(defn)
 
 
+def create_definition_from_adapter(
+    db: Session,
+    ctx: TenantContext,
+    connection_id: uuid.UUID,
+    *,
+    activate: bool = True,
+) -> IntegrationDefinitionResponse:
+    conn = _get_connection_or_404(db, ctx.organization_id, connection_id)
+    manifest = db.get(ConnectorManifest, conn.connector_manifest_id)
+    adapter = (
+        resolve_adapter_for_connector_key(manifest.connector_key)
+        if manifest is not None
+        else resolve_adapter_for_connector_key("generic-rest")
+    )
+    payload_dict = adapter.build_default_definition_payload(conn.base_url)
+    payload = CreateIntegrationDefinitionRequest(**payload_dict)
+    created = create_definition(db, ctx, connection_id, payload)
+    if activate and created.is_validated:
+        return activate_definition(db, ctx, connection_id, created.id)
+    return created
+
+
 def get_active_definition_or_400(
     db: Session, organization_id: uuid.UUID, connection_id: uuid.UUID
 ) -> IntegrationDefinition:
@@ -460,6 +513,12 @@ def execute_connection_request(
 ) -> ExecuteRequestResponse:
     conn = _get_connection_or_404(db, ctx.organization_id, connection_id)
     defn = get_active_definition_or_400(db, ctx.organization_id, conn.id)
+    manifest = db.get(ConnectorManifest, conn.connector_manifest_id)
+    adapter = (
+        resolve_adapter_for_connector_key(manifest.connector_key)
+        if manifest is not None
+        else resolve_adapter_for_connector_key("generic-rest")
+    )
 
     resource = next(
         (r for r in defn.resources if r.get("name") == payload.resource_name),
@@ -501,6 +560,8 @@ def execute_connection_request(
             paginate=payload.paginate,
             max_pages_override=payload.max_pages,
             idempotency_key=payload.idempotency_key,
+            adapter=adapter,
+            extra_config=conn.extra_config,
         )
         record_audit_event(
             db,
@@ -532,3 +593,141 @@ def execute_connection_request(
         )
         db.commit()
         raise
+
+
+def _adapter_to_summary(adapter: ProviderAdapter) -> ProviderAdapterSummaryResponse:
+    meta = adapter.provider_metadata()
+    return ProviderAdapterSummaryResponse(
+        adapter_key=meta.adapter_key,
+        provider_name=meta.provider_name,
+        product_name=meta.product_name,
+        system_category=meta.system_category.value,
+        supported_versions=meta.supported_versions,
+        adapter_version=meta.adapter_version,
+        is_test_provider=meta.is_test_provider,
+        implementation_stage=meta.implementation_stage.value,
+        description=meta.description,
+        supported_auth_methods=meta.supported_auth_methods,
+        required_config_fields=[
+            {
+                "name": f.name,
+                "field_type": f.field_type,
+                "required": f.required,
+                "description": f.description,
+                "allowed_values": f.allowed_values,
+            }
+            for f in meta.required_config_fields
+        ],
+        optional_config_fields=[
+            {
+                "name": f.name,
+                "field_type": f.field_type,
+                "required": f.required,
+                "description": f.description,
+                "allowed_values": f.allowed_values,
+            }
+            for f in meta.optional_config_fields
+        ],
+        required_credential_fields_by_auth=meta.required_credential_fields_by_auth,
+        required_scopes_or_permissions=meta.required_scopes_or_permissions,
+        supported_read_operations=adapter.get_supported_read_operations(),
+        supported_write_operations=adapter.get_supported_write_operations(),
+        resources=[
+            {
+                "name": r.name,
+                "canonical_entity_type": r.canonical_entity_type,
+                "endpoint_path": r.endpoint_path,
+                "read_operations": r.read_operations,
+                "write_operations": r.write_operations,
+                "supports_delete": r.supports_delete,
+                "supports_compensation": r.supports_compensation,
+                "required_permissions": r.required_permissions,
+                "notes": r.notes,
+            }
+            for r in meta.resources
+        ],
+        pagination_strategies=meta.pagination_strategies,
+        default_pagination_rules=meta.default_pagination_rules,
+        supports_webhooks=meta.supports_webhooks,
+        webhook_signature_header=meta.webhook_signature_header,
+        supports_polling=meta.supports_polling,
+        supports_token_refresh=meta.supports_token_refresh,
+        supports_remote_revocation=meta.supports_remote_revocation,
+        health_probe_path=meta.health_probe_path,
+        known_restrictions=meta.known_restrictions,
+        manifest_template=adapter.build_manifest_template(),
+    )
+
+
+def list_registered_adapters() -> list[ProviderAdapterSummaryResponse]:
+    return [_adapter_to_summary(a) for a in list_provider_adapters()]
+
+
+def get_adapter_readiness_report(adapter_key: str) -> dict[str, Any]:
+    return evaluate_provider_readiness(adapter_key)
+
+
+def validate_adapter_configuration(
+    db: Session,
+    ctx: TenantContext,
+    adapter_key: str,
+    payload: ValidateAdapterConfigRequest,
+) -> ValidateAdapterConfigResponse:
+    adapter = get_provider_adapter(adapter_key)
+    if adapter is None:
+        raise NotFoundError("ProviderAdapter", adapter_key)
+
+    cfg_res = adapter.validate_configuration(
+        base_url=payload.base_url,
+        auth_method=payload.auth_method,
+        extra_config=payload.extra_config,
+        resolve_dns=payload.resolve_dns,
+    )
+    cred_valid: bool | None = None
+    cred_errors: list[str] = []
+    cred_warnings: list[str] = []
+    cred_summary: dict[str, Any] | None = None
+
+    if payload.credential_payload is not None:
+        cred_res = adapter.validate_credentials(
+            auth_method=payload.auth_method,
+            credential_payload=payload.credential_payload,
+            extra_config=payload.extra_config,
+        )
+        cred_valid = cred_res.valid
+        cred_errors = cred_res.errors
+        cred_warnings = cred_res.warnings
+        cred_summary = cred_res.redacted_summary
+
+    overall = cfg_res.valid and (cred_valid is not False)
+    record_audit_event(
+        db,
+        organization_id=ctx.organization_id,
+        actor_user_id=ctx.user_id,
+        connector_id=adapter_key,
+        operation="integration_adapter.validate_config",
+        result="success" if overall else "failure",
+        error_category=None if overall else "validation_error",
+        message=f"Validated provider adapter configuration for '{adapter_key}' (valid={overall}).",
+        details={
+            "adapter_key": adapter_key,
+            "configuration_valid": cfg_res.valid,
+            "credentials_valid": cred_valid,
+            "configuration_errors": cfg_res.errors,
+            "credential_errors": cred_errors,
+        },
+    )
+    db.commit()
+    return ValidateAdapterConfigResponse(
+        adapter_key=adapter_key,
+        configuration_valid=cfg_res.valid,
+        credentials_valid=cred_valid,
+        overall_valid=overall,
+        normalized_base_url=cfg_res.normalized_base_url,
+        configuration_errors=cfg_res.errors,
+        configuration_warnings=cfg_res.warnings,
+        credential_errors=cred_errors,
+        credential_warnings=cred_warnings,
+        sanitized_extra_config=cfg_res.sanitized_extra_config,
+        redacted_credential_summary=cred_summary,
+    )

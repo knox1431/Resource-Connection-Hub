@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import func, select
@@ -84,7 +85,68 @@ def _apply_transform(value: Any, transform: str, args: dict[str, Any]) -> Any:
     if transform == "map_enum":
         table = args.get("map") or {}
         return table.get(str(value), args.get("default", value))
+    if transform == "false_to_null":
+        if value is False or value == "":
+            return None
+        return value
+    if transform == "array_index":
+        if value is False or value is None:
+            return None
+        if isinstance(value, (list, tuple)):
+            idx = int(args.get("index", 0))
+            if -len(value) <= idx < len(value):
+                return value[idx]
+            return None
+        return value
+    if transform == "iso_datetime":
+        if value is False or value is None or value == "":
+            return None
+        if isinstance(value, datetime):
+            dt = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc).isoformat()
+        raw_s = str(value).strip()
+        # Handle Odoo naive UTC 'YYYY-MM-DD HH:MM:SS' or ISO-8601 'Z'
+        normalized = raw_s.replace("Z", "+00:00")
+        if " " in normalized and "T" not in normalized:
+            normalized = normalized.replace(" ", "T", 1)
+        dt = datetime.fromisoformat(normalized)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).isoformat()
     raise ValueError(f"Unsupported transform '{transform}'")
+
+
+_SEGMENT_RE = re.compile(r"^([^\[\]]+)(?:\[(\d+)\])?$")
+
+
+def _extract_source_value(payload: dict[str, Any], source_field: str) -> tuple[Any, str | None]:
+    """Extract a value from flat keys, dot-paths (e.g. 'properties.email'), or indexed arrays (e.g. 'product_id[0]')."""
+    if source_field in payload:
+        return payload[source_field], source_field
+
+    parts = source_field.split(".")
+    cur: Any = payload
+    top_key: str | None = None
+    for i, part in enumerate(parts):
+        m = _SEGMENT_RE.match(part)
+        if not m:
+            return None, None
+        key, idx_str = m.group(1), m.group(2)
+        if i == 0:
+            top_key = key
+        if not isinstance(cur, dict) or key not in cur:
+            return None, None
+        cur = cur[key]
+        if idx_str is not None:
+            if cur is False or cur is None:
+                return None, top_key
+            if not isinstance(cur, (list, tuple)):
+                return None, top_key
+            idx = int(idx_str)
+            if idx >= len(cur):
+                return None, top_key
+            cur = cur[idx]
+    return cur, top_key
 
 
 def _check_type(value: Any, expected_type: str) -> bool:
@@ -100,6 +162,16 @@ def _check_type(value: Any, expected_type: str) -> bool:
         return isinstance(value, bool)
     if expected_type == "email":
         return isinstance(value, str) and bool(_EMAIL_RE.match(value))
+    if expected_type == "datetime":
+        if isinstance(value, datetime):
+            return True
+        if not isinstance(value, str):
+            return False
+        try:
+            datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+            return True
+        except ValueError:
+            return False
     return True
 
 
@@ -175,8 +247,11 @@ def execute_mapping_rules(
 
         raw_val = None
         if source_field:
-            consumed_sources.add(source_field)
-            raw_val = sample_payload.get(source_field)
+            raw_val, top_key = _extract_source_value(sample_payload, source_field)
+            if top_key:
+                consumed_sources.add(top_key)
+            else:
+                consumed_sources.add(source_field)
         if raw_val is None and default_val is not None:
             raw_val = default_val
 

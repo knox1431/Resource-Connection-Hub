@@ -12,6 +12,7 @@ from app.core.errors import RCHError
 from app.core.messaging import get_redis_client
 from app.core.redaction import redact_data
 from app.core.telemetry import get_correlation_id
+from app.modules.integration_engine.adapters import ProviderAdapter
 from app.modules.integration_engine.ssrf import validate_outbound_url
 
 MAX_REQUEST_BODY_BYTES = 2_097_152  # 2 MiB
@@ -116,6 +117,7 @@ def _send_single_request(
     allow_test_provider_host: bool,
     error_mappings: dict[str, str],
     response_schema: dict[str, Any] | None,
+    adapter: ProviderAdapter | None = None,
 ) -> tuple[int, Any, dict[str, str]]:
     validated_url = validate_outbound_url(
         url,
@@ -202,6 +204,13 @@ def _send_single_request(
 
     text_body = raw_body.decode("utf-8", errors="replace")
     if status_code >= 400:
+        if adapter is not None:
+            raise adapter.normalize_error(
+                status_code=status_code,
+                body_text=text_body[:500],
+                headers=resp_headers,
+                error_mappings=error_mappings,
+            )
         raise _classify_http_error(status_code, text_body[:500], resp_headers, error_mappings)
 
     if not text_body.strip():
@@ -256,8 +265,27 @@ def execute_outbound_operation(
     paginate: bool = False,
     max_pages_override: int | None = None,
     idempotency_key: str | None = None,
+    adapter: ProviderAdapter | None = None,
+    extra_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute an HTTP operation (single or paginated) with full security and schema validation."""
+    rpm = int(rate_limit_settings.get("requests_per_minute", 60))
+    if adapter is not None and adapter.adapter_key() == "odoo-ims":
+        _enforce_local_rate_limit(connection_id, rpm)
+        return adapter.execute_jsonrpc_operation(  # type: ignore[attr-defined]
+            base_url=base_url,
+            resource=resource,
+            auth_headers=auth_headers or {},
+            extra_config=extra_config,
+            path_params=path_params,
+            query_params=query_params,
+            pagination_rules=pagination_rules,
+            timeout_settings=timeout_settings,
+            max_response_bytes=max_response_bytes,
+            allow_test_provider_host=allow_test_provider_host,
+            paginate=paginate,
+            max_pages_override=max_pages_override,
+        )
     method = str(resource["method"]).upper()
     raw_path = str(resource["path"])
     try:
@@ -294,6 +322,7 @@ def execute_outbound_operation(
 
     base_query: dict[str, Any] = {}
     base_query.update(default_query_params)
+    base_query.update(resource.get("default_query_params") or {})
     if auth_query_params:
         base_query.update(auth_query_params)
     base_query.update(query_params)
@@ -319,6 +348,7 @@ def execute_outbound_operation(
             allow_test_provider_host=allow_test_provider_host,
             error_mappings=error_mappings,
             response_schema=resp_schema,
+            adapter=adapter,
         )
         items_path = effective_pagination.get("items_path", "items")
         extracted_items = _extract_by_dot_path(data, items_path) if isinstance(data, dict) else None
@@ -366,6 +396,7 @@ def execute_outbound_operation(
             allow_test_provider_host=allow_test_provider_host,
             error_mappings=error_mappings,
             response_schema=resp_schema,
+            adapter=adapter,
         )
         pages_fetched += 1
         page_items = (

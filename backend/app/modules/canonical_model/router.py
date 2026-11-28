@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from typing import Any
+import uuid
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -18,6 +19,8 @@ from app.modules.canonical_model.schemas import (
     ExternalRecordLinkResponse,
     UpsertInventoryBalanceRequest,
 )
+from app.modules.identity_resolution import manual_service as ir_manual_service
+from app.modules.identity_resolution.schemas import ManualLinkRequest, UnlinkExternalLinkResponse
 
 router = APIRouter(tags=["Canonical Business Data Model"])
 
@@ -82,6 +85,32 @@ def list_external_links(
     db: Session = Depends(get_db),
 ) -> list[ExternalRecordLinkResponse]:
     return service.list_external_links(db, ctx)
+
+
+@router.post(
+    "/api/v1/canonical/external-links/link",
+    response_model=ExternalRecordLinkResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def manual_link_external_record(
+    payload: ManualLinkRequest,
+    ctx: TenantContext = Depends(require_roles(*OPERATOR_ROLES)),
+    db: Session = Depends(get_db),
+) -> ExternalRecordLinkResponse:
+    return ir_manual_service.manual_link_external_record(db, ctx, payload)
+
+
+@router.delete(
+    "/api/v1/canonical/external-links/{link_id}",
+    response_model=UnlinkExternalLinkResponse,
+)
+def manual_unlink_external_record(
+    link_id: uuid.UUID,
+    reason: str = Query(..., min_length=3, max_length=1000),
+    ctx: TenantContext = Depends(require_roles(*OPERATOR_ROLES)),
+    db: Session = Depends(get_db),
+) -> UnlinkExternalLinkResponse:
+    return ir_manual_service.manual_unlink_external_record(db, ctx, link_id, reason=reason)
 
 
 @router.get("/api/v1/canonical/{resource_slug}")

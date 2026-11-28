@@ -25,7 +25,10 @@ PROTECTED_DOMAIN_FIELDS: dict[str, frozenset[str]] = {
     "inventory_balance": frozenset({"on_hand_qty", "reserved_qty", "available_qty"}),
     "sales_order": frozenset({"total_amount", "currency", "status"}),
     "purchase_request": frozenset({"status", "total_estimated_amount", "approved_by_user_id", "approved_at"}),
-    "purchase_order_reference": frozenset({"status", "external_po_id"}),
+    "purchase_order_reference": frozenset({"status", "external_po_id", "currency", "total_amount", "approval_status"}),
+    "purchase_order_line": frozenset({"quantity", "unit_price", "line_total"}),
+    "goods_receipt": frozenset({"status", "received_at"}),
+    "goods_receipt_line": frozenset({"received_quantity", "accepted_quantity", "rejected_quantity"}),
     "reservation": frozenset({"quantity", "status"}),
 }
 
@@ -170,7 +173,31 @@ def _queue_conflict(
     strategy: str,
     reason: str,
     protected: bool,
+    commit: bool = True,
 ) -> EvaluateUpdateResponse:
+    # Deduplicate identical open conflicts (e.g. from retried or replayed sync events)
+    existing_open = db.execute(
+        select(OwnershipConflict).where(
+            OwnershipConflict.organization_id == organization_id,
+            OwnershipConflict.entity_type == req.entity_type,
+            OwnershipConflict.entity_id == req.entity_id,
+            OwnershipConflict.field_name == req.field_name,
+            OwnershipConflict.status == "open",
+        )
+    ).scalars().all()
+    for open_c in existing_open:
+        if (
+            open_c.incoming_value == req.incoming_value
+            and open_c.incoming_source_connection_id == req.incoming_source_connection_id
+        ):
+            return EvaluateUpdateResponse(
+                decision="conflict_queued",
+                resulting_value=req.existing_value,
+                conflict_id=open_c.id,
+                protected_field=protected,
+                reason=open_c.reason,
+            )
+
     conflict = OwnershipConflict(
         organization_id=organization_id,
         entity_type=req.entity_type,
@@ -203,7 +230,10 @@ def _queue_conflict(
             "protected_field": protected,
         },
     )
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     return EvaluateUpdateResponse(
         decision="conflict_queued",
         resulting_value=req.existing_value,
@@ -219,6 +249,7 @@ def evaluate_field_update(
     organization_id: uuid.UUID,
     actor_user_id: uuid.UUID | None,
     req: EvaluateUpdateRequest,
+    commit: bool = True,
 ) -> EvaluateUpdateResponse:
     protected = is_protected_field(req.entity_type, req.field_name)
 
@@ -246,6 +277,7 @@ def evaluate_field_update(
                     f"without an authoritative ownership policy; queued for manual review."
                 ),
                 protected=True,
+                commit=commit,
             )
         return EvaluateUpdateResponse(
             decision="apply_incoming",
@@ -277,6 +309,7 @@ def evaluate_field_update(
                 f"incoming connection is not the authoritative source."
             ),
             protected=protected,
+            commit=commit,
         )
 
     if strategy == "source_priority":
@@ -304,6 +337,7 @@ def evaluate_field_update(
                 f"(rank {ex_rank}) on '{req.entity_type}.{req.field_name}'."
             ),
             protected=protected,
+            commit=commit,
         )
 
     if strategy == "safe_lww":
@@ -320,6 +354,7 @@ def evaluate_field_update(
                     f"'{req.entity_type}.{req.field_name}'; manual conflict review required."
                 ),
                 protected=True,
+                commit=commit,
             )
         if not req.incoming_timestamp_reliable or req.incoming_updated_at is None or req.existing_updated_at is None:
             return _queue_conflict(
@@ -330,6 +365,7 @@ def evaluate_field_update(
                 strategy=strategy,
                 reason="Safe-LWW requires reliable timestamps on both existing and incoming records.",
                 protected=protected,
+                commit=commit,
             )
         if req.incoming_updated_at > req.existing_updated_at:
             return EvaluateUpdateResponse(
@@ -355,6 +391,7 @@ def evaluate_field_update(
                 strategy=strategy,
                 reason=f"Protected field '{req.entity_type}.{req.field_name}' requires manual review instead of auto-merge.",
                 protected=True,
+                commit=commit,
             )
         rule = policy.merge_rule
         if rule == "keep_existing":
@@ -390,6 +427,7 @@ def evaluate_field_update(
         strategy="manual_review",
         reason=f"Manual conflict review policy triggered for '{req.entity_type}.{req.field_name}'.",
         protected=protected,
+        commit=commit,
     )
 
 

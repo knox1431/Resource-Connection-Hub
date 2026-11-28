@@ -7,6 +7,18 @@ import {
   WorkflowExecutionItem,
   apiRequest,
 } from "@/lib/api";
+import {
+  AlertBanner,
+  Button,
+  ConfirmDialog,
+  EmptyState,
+  LoadingState,
+  PageHeader,
+  SectionCard,
+  StatusBadge,
+  TableWrap,
+  statusTone,
+} from "@/components/ui";
 
 interface SalesOrderSummary {
   id: string;
@@ -26,8 +38,16 @@ export default function WorkflowExecutionPage() {
 
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [starting, setStarting] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [confirmAction, setConfirmAction] = useState<{
+    kind: "reject" | "compensate";
+    wf: WorkflowExecutionItem;
+  } | null>(null);
 
   async function loadAll() {
+    setLoading(true);
     setError(null);
     try {
       const [wfData, cData, soData] = await Promise.all([
@@ -39,10 +59,15 @@ export default function WorkflowExecutionPage() {
       setConnections(cData);
       setSalesOrders(soData);
       if (!inventoryConnId && cData.length > 0) setInventoryConnId(cData[0].id);
-      if (!procurementConnId && cData.length > 0) setProcurementConnId(cData[0].id);
+      if (!procurementConnId && cData.length > 0)
+        setProcurementConnId(cData[0].id);
       if (!salesOrderId && soData.length > 0) setSalesOrderId(soData[0].id);
     } catch (err) {
-      setError(err instanceof RchApiError ? err.message : "Failed to load workflows.");
+      setError(
+        err instanceof RchApiError ? err.message : "Failed to load workflows."
+      );
+    } finally {
+      setLoading(false);
     }
   }
 
@@ -54,6 +79,7 @@ export default function WorkflowExecutionPage() {
     e.preventDefault();
     setError(null);
     setNotice(null);
+    setStarting(true);
     try {
       const wf = await apiRequest<WorkflowExecutionItem>(
         "/api/v1/workflows/order-to-procurement",
@@ -74,18 +100,26 @@ export default function WorkflowExecutionPage() {
           ? `[${err.category}] ${err.message}`
           : "Failed to start workflow."
       );
+    } finally {
+      setStarting(false);
     }
   }
 
-  async function handleApprove(executionId: string, decision: "approve" | "reject") {
+  async function handleApprove(
+    executionId: string,
+    decision: "approve" | "reject"
+  ) {
     setError(null);
     setNotice(null);
+    const key = `${executionId}:${decision}`;
+    setBusyAction(key);
     try {
       const wf = await apiRequest<WorkflowExecutionItem>(
         `/api/v1/workflows/executions/${executionId}/approve`,
         { method: "POST", body: { decision } }
       );
-      setNotice(`Workflow ${decision}d -> status=${wf.status}.`);
+      setNotice(`Workflow ${decision}d — status=${wf.status}.`);
+      setConfirmAction(null);
       await loadAll();
     } catch (err) {
       setError(
@@ -93,250 +127,374 @@ export default function WorkflowExecutionPage() {
           ? `${err.message}${err.remediation ? ` — ${err.remediation}` : ""}`
           : "Approval action failed."
       );
+    } finally {
+      setBusyAction(null);
     }
   }
 
   async function handleReconcile(executionId: string) {
     setError(null);
     setNotice(null);
+    const key = `${executionId}:reconcile`;
+    setBusyAction(key);
     try {
       const wf = await apiRequest<WorkflowExecutionItem>(
         `/api/v1/workflows/executions/${executionId}/reconcile`,
         { method: "POST" }
       );
-      setNotice(`Reconciled uncertain external write -> status=${wf.status}.`);
+      setNotice(`Reconciled uncertain external write — status=${wf.status}.`);
       await loadAll();
     } catch (err) {
-      setError(err instanceof RchApiError ? err.message : "Reconciliation failed.");
+      setError(
+        err instanceof RchApiError ? err.message : "Reconciliation failed."
+      );
+    } finally {
+      setBusyAction(null);
     }
   }
 
   async function handleCompensate(executionId: string) {
     setError(null);
     setNotice(null);
+    const key = `${executionId}:compensate`;
+    setBusyAction(key);
     try {
       const wf = await apiRequest<WorkflowExecutionItem>(
         `/api/v1/workflows/executions/${executionId}/compensate`,
         { method: "POST" }
       );
-      setNotice(`Executed compensating action -> status=${wf.status}.`);
+      setNotice(`Executed compensating action — status=${wf.status}.`);
+      setConfirmAction(null);
       await loadAll();
     } catch (err) {
-      setError(err instanceof RchApiError ? err.message : "Compensation failed.");
+      setError(
+        err instanceof RchApiError ? err.message : "Compensation failed."
+      );
+    } finally {
+      setBusyAction(null);
     }
   }
 
+  const selectedInvConn = connections.find((c) => c.id === inventoryConnId);
+  const selectedProcConn = connections.find((c) => c.id === procurementConnId);
+  const usingTestProvider = Boolean(
+    selectedInvConn?.is_test_provider || selectedProcConn?.is_test_provider
+  );
+
   return (
     <div>
-      <div
-        style={{
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          marginBottom: 12,
-        }}
-      >
-        <div>
-          <h1 style={{ margin: 0 }}>Workflow execution</h1>
-          <p style={{ color: "var(--muted)", margin: "4px 0 0" }}>
-            Order-to-Procurement workflow orchestration with durable checkpoints,
-            approval gates, uncertain-outcome reconciliation, and supported compensation.
-          </p>
-        </div>
-        <button className="btn btn-secondary" onClick={loadAll}>
-          Refresh
-        </button>
-      </div>
+      <PageHeader
+        title="Workflow execution"
+        subtitle="Order-to-Procurement orchestration with durable checkpoints, approval gates, uncertain-outcome reconciliation, and supported compensation."
+        actions={
+          <Button variant="secondary" loading={loading} onClick={loadAll}>
+            Refresh
+          </Button>
+        }
+      />
 
-      {error && <div className="error-box">{error}</div>}
+      {error && (
+        <AlertBanner
+          tone="error"
+          title="Workflow error"
+          message={error}
+          onDismiss={() => setError(null)}
+        />
+      )}
       {notice && (
-        <div className="card" style={{ borderColor: "var(--ok)" }}>
-          {notice}
-        </div>
+        <AlertBanner
+          tone="success"
+          message={notice}
+          onDismiss={() => setNotice(null)}
+        />
       )}
 
-      <div className="card">
-        <h2 style={{ marginTop: 0, fontSize: 16 }}>
-          Start Order-to-Procurement Workflow
-        </h2>
-        <form onSubmit={handleStartWorkflow} className="grid grid-3">
-          <div>
-            <label className="label">Canonical Sales Order</label>
-            <select
-              className="select"
-              value={salesOrderId}
-              onChange={(e) => setSalesOrderId(e.target.value)}
-            >
-              {salesOrders.map((so) => (
-                <option key={so.id} value={so.id}>
-                  {so.order_number} ({so.status}, ${so.total_amount})
-                </option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <label className="label">Inventory Connection (IMS)</label>
-            <select
-              className="select"
-              value={inventoryConnId}
-              onChange={(e) => setInventoryConnId(e.target.value)}
-            >
-              {connections.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <label className="label">Procurement Connection (VMS/ERP)</label>
-            <select
-              className="select"
-              value={procurementConnId}
-              onChange={(e) => setProcurementConnId(e.target.value)}
-            >
-              {connections.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <button
-              className="btn"
-              type="submit"
-              disabled={!salesOrderId || !inventoryConnId || !procurementConnId}
-            >
-              Start Order-to-Procurement
-            </button>
-          </div>
-        </form>
-      </div>
-
-      {executions.length === 0 ? (
-        <div className="card" style={{ color: "var(--muted)" }}>
-          No workflow executions recorded yet.
-        </div>
-      ) : (
-        executions.map((wf) => (
-          <div className="card" key={wf.id}>
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                flexWrap: "wrap",
-                gap: 8,
-                marginBottom: 10,
-              }}
-            >
-              <div>
-                <span className="mono" style={{ fontWeight: 700 }}>
-                  {wf.workflow_key}
-                </span>{" "}
-                <span
-                  className={`badge ${
-                    wf.status === "completed"
-                      ? "badge-ok"
-                      : wf.status === "failed" || wf.status === "rejected"
-                        ? "badge-danger"
-                        : "badge-warn"
-                  }`}
+      <SectionCard
+        title="Start Order-to-Procurement Workflow"
+        subtitle="Select a canonical sales order and the target inventory and procurement connections."
+      >
+        {loading && connections.length === 0 && salesOrders.length === 0 ? (
+          <LoadingState label="Loading sales orders and connections..." />
+        ) : salesOrders.length === 0 ? (
+          <EmptyState
+            title="No canonical sales orders available"
+            description="Synchronize sales orders from an external system on Synchronization activity before starting an Order-to-Procurement workflow."
+          />
+        ) : (
+          <form onSubmit={handleStartWorkflow} className="stack">
+            <div className="grid grid-3">
+              <div className="field">
+                <label className="label" htmlFor="wf-order">
+                  Canonical Sales Order
+                </label>
+                <select
+                  id="wf-order"
+                  className="select"
+                  value={salesOrderId}
+                  onChange={(e) => setSalesOrderId(e.target.value)}
                 >
-                  {wf.status}
-                </span>
-                <div className="mono" style={{ color: "var(--muted)", marginTop: 2 }}>
-                  Order: {String(wf.context_payload.order_number || "-")} | Checkpoint: step{" "}
-                  {wf.checkpoint_step_index} | Corr: {wf.correlation_id}
-                </div>
+                  {salesOrders.map((so) => (
+                    <option key={so.id} value={so.id}>
+                      {so.order_number} ({so.status}, ${so.total_amount})
+                    </option>
+                  ))}
+                </select>
               </div>
-              <div style={{ display: "flex", gap: 8 }}>
-                {wf.status === "awaiting_approval" && (
-                  <>
-                    <button
-                      className="btn"
-                      onClick={() => handleApprove(wf.id, "approve")}
-                    >
-                      Approve Procurement
-                    </button>
-                    <button
-                      className="btn btn-danger"
-                      onClick={() => handleApprove(wf.id, "reject")}
-                    >
-                      Reject
-                    </button>
-                  </>
-                )}
-                {wf.status === "uncertain_outcome" && (
-                  <button
-                    className="btn"
-                    onClick={() => handleReconcile(wf.id)}
-                  >
-                    Reconcile Uncertain Write
-                  </button>
-                )}
-                {Boolean(wf.context_payload.external_reservation_ref) &&
-                  wf.status !== "compensated" && (
-                    <button
-                      className="btn btn-secondary"
-                      onClick={() => handleCompensate(wf.id)}
-                    >
-                      Compensate Reservation
-                    </button>
-                  )}
+              <div className="field">
+                <label className="label" htmlFor="wf-ims">
+                  Inventory Connection (IMS)
+                </label>
+                <select
+                  id="wf-ims"
+                  className="select"
+                  value={inventoryConnId}
+                  onChange={(e) => setInventoryConnId(e.target.value)}
+                >
+                  {connections.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                      {c.is_test_provider ? " [TEST PROVIDER]" : ""}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label className="label" htmlFor="wf-proc">
+                  Procurement Connection (VMS/ERP)
+                </label>
+                <select
+                  id="wf-proc"
+                  className="select"
+                  value={procurementConnId}
+                  onChange={(e) => setProcurementConnId(e.target.value)}
+                >
+                  {connections.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                      {c.is_test_provider ? " [TEST PROVIDER]" : ""}
+                    </option>
+                  ))}
+                </select>
               </div>
             </div>
 
-            {wf.error_message && (
-              <div className="error-box" style={{ marginBottom: 10 }}>
-                {wf.error_message}
+            {usingTestProvider && (
+              <div className="row">
+                <StatusBadge tone="warn">
+                  TEST PROVIDER (NON-PRODUCTION)
+                </StatusBadge>
+                <span className="cell-muted">
+                  Selected workflow target uses the local test harness
+                  connection.
+                </span>
               </div>
             )}
 
-            <table className="table">
-              <thead>
-                <tr>
-                  <th>Step</th>
-                  <th>Type</th>
-                  <th>Status</th>
-                  <th>External Ref</th>
-                  <th>Output / Error</th>
-                </tr>
-              </thead>
-              <tbody>
-                {wf.steps.map((s) => (
-                  <tr key={s.id}>
-                    <td className="mono">
-                      {s.step_index}. {s.step_name}
-                    </td>
-                    <td className="mono">{s.step_type}</td>
-                    <td>
-                      <span
-                        className={`badge ${
-                          s.status === "completed"
-                            ? "badge-ok"
-                            : s.status === "failed"
-                              ? "badge-danger"
-                              : s.status === "pending"
-                                ? ""
-                                : "badge-warn"
-                        }`}
-                      >
-                        {s.status}
+            <div className="form-footer">
+              <Button
+                type="submit"
+                loading={starting}
+                disabled={
+                  !salesOrderId || !inventoryConnId || !procurementConnId
+                }
+              >
+                Start Order-to-Procurement
+              </Button>
+            </div>
+          </form>
+        )}
+      </SectionCard>
+
+      <SectionCard
+        title="Workflow Executions"
+        count={executions.length}
+        subtitle="Track step checkpoints, approve or reject procurement gates, reconcile uncertain external writes, or run supported compensation."
+      >
+        {loading && executions.length === 0 ? (
+          <LoadingState label="Loading workflow executions..." />
+        ) : executions.length === 0 ? (
+          <EmptyState
+            title="No workflow executions recorded yet"
+            description="Start an Order-to-Procurement workflow above to execute cross-system stock checks, reservations, approval gates, and procurement writes."
+          />
+        ) : (
+          <div className="stack">
+            {executions.map((wf) => (
+              <div className="workflow-card" key={wf.id}>
+                <div className="card-header" style={{ marginBottom: 12 }}>
+                  <div>
+                    <div className="row" style={{ gap: 8 }}>
+                      <span className="mono cell-primary" style={{ fontSize: 14 }}>
+                        {wf.workflow_key}
                       </span>
-                    </td>
-                    <td className="mono">{s.external_operation_ref || "-"}</td>
-                    <td className="mono" style={{ color: "var(--muted)" }}>
-                      {s.error_message || JSON.stringify(s.output_payload)}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+                      <StatusBadge tone={statusTone(wf.status)} dot>
+                        {wf.status}
+                      </StatusBadge>
+                    </div>
+                    <div className="mono cell-muted" style={{ marginTop: 4 }}>
+                      Order:{" "}
+                      {String(wf.context_payload.order_number || "—")} &middot;
+                      Checkpoint: step {wf.checkpoint_step_index} &middot; Corr:{" "}
+                      {wf.correlation_id}
+                    </div>
+                  </div>
+                  <div className="row">
+                    {wf.status === "awaiting_approval" && (
+                      <>
+                        <Button
+                          size="sm"
+                          loading={busyAction === `${wf.id}:approve`}
+                          onClick={() => handleApprove(wf.id, "approve")}
+                        >
+                          Approve Procurement
+                        </Button>
+                        <Button
+                          variant="danger"
+                          size="sm"
+                          onClick={() =>
+                            setConfirmAction({ kind: "reject", wf })
+                          }
+                        >
+                          Reject
+                        </Button>
+                      </>
+                    )}
+                    {wf.status === "uncertain_outcome" && (
+                      <Button
+                        size="sm"
+                        loading={busyAction === `${wf.id}:reconcile`}
+                        onClick={() => handleReconcile(wf.id)}
+                      >
+                        Reconcile Uncertain Write
+                      </Button>
+                    )}
+                    {Boolean(wf.context_payload.external_reservation_ref) &&
+                      wf.status !== "compensated" && (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() =>
+                            setConfirmAction({ kind: "compensate", wf })
+                          }
+                        >
+                          Compensate Reservation
+                        </Button>
+                      )}
+                  </div>
+                </div>
+
+                {wf.steps.length > 0 && (
+                  <div className="step-strip">
+                    {wf.steps.map((s) => {
+                      const cls =
+                        s.status === "completed"
+                          ? "done"
+                          : s.status === "failed" || s.status === "rejected"
+                            ? "failed"
+                            : s.status === "awaiting_approval" ||
+                                s.status === "running" ||
+                                s.status === "uncertain_outcome"
+                              ? "active"
+                              : "";
+                      return (
+                        <span
+                          key={s.id}
+                          className={`step-pill ${cls}`.trim()}
+                        >
+                          <span className="mono">{s.step_index}.</span>
+                          <span>{s.step_name}</span>
+                        </span>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {wf.error_message && (
+                  <AlertBanner
+                    tone="error"
+                    title="Execution error"
+                    message={wf.error_message}
+                  />
+                )}
+
+                <TableWrap>
+                  <table className="table">
+                    <thead>
+                      <tr>
+                        <th>Step</th>
+                        <th>Type</th>
+                        <th>Status</th>
+                        <th>External Ref</th>
+                        <th>Output / Error</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {wf.steps.map((s) => (
+                        <tr key={s.id}>
+                          <td className="mono cell-primary">
+                            {s.step_index}. {s.step_name}
+                          </td>
+                          <td className="mono">{s.step_type}</td>
+                          <td>
+                            <StatusBadge tone={statusTone(s.status)} dot>
+                              {s.status}
+                            </StatusBadge>
+                          </td>
+                          <td className="mono cell-muted">
+                            {s.external_operation_ref || "—"}
+                          </td>
+                          <td className="mono cell-muted cell-wrap">
+                            {s.error_message ||
+                              JSON.stringify(s.output_payload)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </TableWrap>
+              </div>
+            ))}
           </div>
-        ))
-      )}
+        )}
+      </SectionCard>
+
+      <ConfirmDialog
+        open={Boolean(confirmAction)}
+        title={
+          confirmAction?.kind === "reject"
+            ? "Reject procurement approval?"
+            : "Compensate external reservation?"
+        }
+        description={
+          confirmAction?.kind === "reject"
+            ? `Rejecting this approval gate halts procurement execution for order ${String(
+                confirmAction.wf.context_payload.order_number || ""
+              )} and marks the workflow as rejected.`
+            : `This will invoke the provider's compensating action to release reservation ${String(
+                confirmAction?.wf.context_payload.external_reservation_ref || ""
+              )}.`
+        }
+        confirmLabel={
+          confirmAction?.kind === "reject"
+            ? "Reject Workflow"
+            : "Run Compensation"
+        }
+        confirmTone="danger"
+        loading={
+          Boolean(confirmAction) &&
+          (busyAction === `${confirmAction?.wf.id}:reject` ||
+            busyAction === `${confirmAction?.wf.id}:compensate`)
+        }
+        onCancel={() => setConfirmAction(null)}
+        onConfirm={() => {
+          if (!confirmAction) return;
+          if (confirmAction.kind === "reject") {
+            handleApprove(confirmAction.wf.id, "reject");
+          } else {
+            handleCompensate(confirmAction.wf.id);
+          }
+        }}
+      />
     </div>
   );
 }

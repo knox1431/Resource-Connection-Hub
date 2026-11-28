@@ -8,6 +8,17 @@ import {
   SyncRunItem,
   apiRequest,
 } from "@/lib/api";
+import {
+  AlertBanner,
+  Button,
+  EmptyState,
+  LoadingState,
+  PageHeader,
+  SectionCard,
+  StatusBadge,
+  TableWrap,
+  statusTone,
+} from "@/components/ui";
 
 export default function SynchronizationActivityPage() {
   const [connections, setConnections] = useState<ConnectionItem[]>([]);
@@ -23,11 +34,18 @@ export default function SynchronizationActivityPage() {
 
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [triggering, setTriggering] = useState(false);
+  const [dispatching, setDispatching] = useState(false);
+  const [replayingId, setReplayingId] = useState<string | null>(null);
 
   async function loadAll() {
+    setLoading(true);
     setError(null);
     try {
-      const evQuery = statusFilter ? `?status=${encodeURIComponent(statusFilter)}` : "";
+      const evQuery = statusFilter
+        ? `?status=${encodeURIComponent(statusFilter)}`
+        : "";
       const [cData, rData, eData] = await Promise.all([
         apiRequest<ConnectionItem[]>("/api/v1/connections"),
         apiRequest<SyncRunItem[]>("/api/v1/sync/runs"),
@@ -38,7 +56,13 @@ export default function SynchronizationActivityPage() {
       setEvents(eData);
       if (!connId && cData.length > 0) setConnId(cData[0].id);
     } catch (err) {
-      setError(err instanceof RchApiError ? err.message : "Failed to load sync activity.");
+      setError(
+        err instanceof RchApiError
+          ? err.message
+          : "Failed to load sync activity."
+      );
+    } finally {
+      setLoading(false);
     }
   }
 
@@ -50,6 +74,7 @@ export default function SynchronizationActivityPage() {
     e.preventDefault();
     setError(null);
     setNotice(null);
+    setTriggering(true);
     try {
       const res = await apiRequest<SyncRunItem>("/api/v1/sync/runs", {
         method: "POST",
@@ -63,7 +88,7 @@ export default function SynchronizationActivityPage() {
         },
       });
       setNotice(
-        `Sync run ${res.mode} finished (${res.status}): ${res.events_processed} processed, ${res.events_deduplicated} deduplicated, ${res.events_dead_lettered} dead-lettered.`
+        `Sync run (${res.mode}) finished with status ${res.status}: ${res.events_processed} processed, ${res.events_deduplicated} deduplicated, ${res.events_dead_lettered} dead-lettered.`
       );
       await loadAll();
     } catch (err) {
@@ -72,199 +97,259 @@ export default function SynchronizationActivityPage() {
           ? `[${err.category}] ${err.message}`
           : "Sync trigger failed."
       );
+    } finally {
+      setTriggering(false);
     }
   }
 
   async function handleReplay(eventId: string) {
     setError(null);
     setNotice(null);
+    setReplayingId(eventId);
     try {
       const res = await apiRequest<SyncEventItem>(
         `/api/v1/sync/events/${eventId}/replay`,
         { method: "POST" }
       );
-      setNotice(`Replayed event ${res.external_record_id}: status=${res.status}.`);
+      setNotice(
+        `Replayed event ${res.external_record_id}: status=${res.status}.`
+      );
       await loadAll();
     } catch (err) {
       setError(err instanceof RchApiError ? err.message : "Replay failed.");
+    } finally {
+      setReplayingId(null);
     }
   }
 
   async function handleDispatchOutbox() {
     setError(null);
     setNotice(null);
+    setDispatching(true);
     try {
       const res = await apiRequest<{ published: number }>(
         "/api/v1/sync/outbox/dispatch",
         { method: "POST" }
       );
-      setNotice(`Dispatched ${res.published} pending outbox events to RabbitMQ.`);
+      setNotice(
+        `Dispatched ${res.published} pending outbox events to RabbitMQ.`
+      );
     } catch (err) {
-      setError(err instanceof RchApiError ? err.message : "Outbox dispatch failed.");
+      setError(
+        err instanceof RchApiError ? err.message : "Outbox dispatch failed."
+      );
+    } finally {
+      setDispatching(false);
     }
   }
 
   return (
     <div>
-      <div
-        style={{
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          marginBottom: 12,
-        }}
-      >
-        <div>
-          <h1 style={{ margin: 0 }}>Synchronization activity</h1>
-          <p style={{ color: "var(--muted)", margin: "4px 0 0" }}>
-            Unified at-least-once synchronization pipeline with idempotent deduplication,
-            transactional outbox, dead-letter handling, and operator replay.
-          </p>
-        </div>
-        <div style={{ display: "flex", gap: 8 }}>
-          <button className="btn btn-secondary" onClick={handleDispatchOutbox}>
-            Dispatch Outbox
-          </button>
-          <button className="btn btn-secondary" onClick={loadAll}>
-            Refresh
-          </button>
-        </div>
-      </div>
+      <PageHeader
+        title="Synchronization activity"
+        subtitle="At-least-once synchronization pipeline with idempotent deduplication, transactional outbox dispatch, dead-letter tracking, and replay."
+        actions={
+          <>
+            <Button
+              variant="secondary"
+              loading={dispatching}
+              onClick={handleDispatchOutbox}
+            >
+              Dispatch Outbox
+            </Button>
+            <Button variant="secondary" loading={loading} onClick={loadAll}>
+              Refresh
+            </Button>
+          </>
+        }
+      />
 
-      {error && <div className="error-box">{error}</div>}
+      {error && (
+        <AlertBanner
+          tone="error"
+          title="Synchronization error"
+          message={error}
+          onDismiss={() => setError(null)}
+        />
+      )}
       {notice && (
-        <div className="card" style={{ borderColor: "var(--ok)" }}>
-          {notice}
-        </div>
+        <AlertBanner
+          tone="success"
+          message={notice}
+          onDismiss={() => setNotice(null)}
+        />
       )}
 
-      <div className="card">
-        <h2 style={{ marginTop: 0, fontSize: 16 }}>Trigger Synchronization Run</h2>
-        <form onSubmit={handleTriggerSync} className="grid grid-3">
-          <div>
-            <label className="label">Connection</label>
-            <select
-              className="select"
-              value={connId}
-              onChange={(e) => setConnId(e.target.value)}
-            >
-              {connections.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <label className="label">Mode</label>
-            <select
-              className="select"
-              value={mode}
-              onChange={(e) => setMode(e.target.value)}
-            >
-              <option value="manual">manual</option>
-              <option value="backfill">backfill</option>
-              <option value="reconciliation">reconciliation</option>
-              <option value="scheduled_poll">scheduled_poll</option>
-            </select>
-          </div>
-          <div>
-            <label className="label">Definition Operation Name</label>
-            <input
-              className="input mono"
-              value={resourceOp}
-              onChange={(e) => setResourceOp(e.target.value)}
-            />
-          </div>
-          <div>
-            <label className="label">External Resource</label>
-            <input
-              className="input mono"
-              value={externalResource}
-              onChange={(e) => setExternalResource(e.target.value)}
-            />
-          </div>
-          <div>
-            <label className="label">Canonical Entity</label>
-            <select
-              className="select"
-              value={canonicalEntity}
-              onChange={(e) => setCanonicalEntity(e.target.value)}
-            >
-              <option value="customer">customer</option>
-              <option value="product">product</option>
-              <option value="inventory_balance">inventory_balance</option>
-              <option value="sales_order">sales_order</option>
-              <option value="vendor">vendor</option>
-            </select>
-          </div>
-          <div style={{ display: "flex", alignItems: "flex-end" }}>
-            <button className="btn" type="submit" disabled={!connId}>
-              Run Synchronization
-            </button>
-          </div>
-        </form>
-      </div>
-
-      <div className="card">
-        <h2 style={{ marginTop: 0, fontSize: 16 }}>Sync Runs ({runs.length})</h2>
-        {runs.length === 0 ? (
-          <div style={{ color: "var(--muted)" }}>No sync runs recorded yet.</div>
+      <SectionCard
+        title="Trigger Synchronization Run"
+        subtitle="Select a connection, sync mode, active integration operation, and target canonical entity."
+      >
+        {connections.length === 0 && !loading ? (
+          <EmptyState
+            title="No connections configured"
+            description="Create and configure an integration connection before triggering synchronization runs."
+          />
         ) : (
-          <table className="table">
-            <thead>
-              <tr>
-                <th>Mode & Resource</th>
-                <th>Status</th>
-                <th>Processed / Dedup / DLQ</th>
-                <th>Cursor</th>
-                <th>Correlation</th>
-              </tr>
-            </thead>
-            <tbody>
-              {runs.map((r) => (
-                <tr key={r.id}>
-                  <td className="mono">
-                    {r.mode}: {r.external_resource} -&gt; {r.canonical_entity_type}
-                  </td>
-                  <td>
-                    <span
-                      className={`badge ${
-                        r.status === "completed"
-                          ? "badge-ok"
-                          : r.status === "failed"
-                            ? "badge-danger"
-                            : "badge-warn"
-                      }`}
-                    >
-                      {r.status}
-                    </span>
-                  </td>
-                  <td className="mono">
-                    {r.events_processed} / {r.events_deduplicated} / {r.events_dead_lettered}
-                  </td>
-                  <td className="mono">{r.cursor_after || "-"}</td>
-                  <td className="mono">{r.correlation_id}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          <form onSubmit={handleTriggerSync} className="stack">
+            <div className="grid grid-3">
+              <div className="field">
+                <label className="label" htmlFor="sync-conn">
+                  Connection
+                </label>
+                <select
+                  id="sync-conn"
+                  className="select"
+                  value={connId}
+                  onChange={(e) => setConnId(e.target.value)}
+                >
+                  {connections.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label className="label" htmlFor="sync-mode">
+                  Sync Mode
+                </label>
+                <select
+                  id="sync-mode"
+                  className="select"
+                  value={mode}
+                  onChange={(e) => setMode(e.target.value)}
+                >
+                  <option value="manual">manual</option>
+                  <option value="backfill">backfill</option>
+                  <option value="reconciliation">reconciliation</option>
+                  <option value="scheduled_poll">scheduled_poll</option>
+                </select>
+              </div>
+              <div className="field">
+                <label className="label" htmlFor="sync-op">
+                  Definition Operation Name
+                </label>
+                <input
+                  id="sync-op"
+                  className="input mono"
+                  value={resourceOp}
+                  onChange={(e) => setResourceOp(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label className="label" htmlFor="sync-ext">
+                  External Resource
+                </label>
+                <input
+                  id="sync-ext"
+                  className="input mono"
+                  value={externalResource}
+                  onChange={(e) => setExternalResource(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label className="label" htmlFor="sync-entity">
+                  Canonical Entity
+                </label>
+                <select
+                  id="sync-entity"
+                  className="select"
+                  value={canonicalEntity}
+                  onChange={(e) => setCanonicalEntity(e.target.value)}
+                >
+                  <option value="customer">customer</option>
+                  <option value="product">product</option>
+                  <option value="inventory_balance">inventory_balance</option>
+                  <option value="sales_order">sales_order</option>
+                  <option value="vendor">vendor</option>
+                </select>
+              </div>
+            </div>
+            <div className="form-footer">
+              <Button type="submit" loading={triggering} disabled={!connId}>
+                Run Synchronization
+              </Button>
+            </div>
+          </form>
         )}
-      </div>
+      </SectionCard>
 
-      <div className="card">
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            marginBottom: 12,
-          }}
-        >
-          <h2 style={{ margin: 0, fontSize: 16 }}>
-            Sync Events & Dead-Letter Queue ({events.length})
-          </h2>
+      <SectionCard
+        title="Sync Runs"
+        count={runs.length}
+        subtitle="Execution history showing processed, deduplicated, and dead-lettered event counts."
+      >
+        {loading && runs.length === 0 ? (
+          <LoadingState label="Loading synchronization runs..." />
+        ) : runs.length === 0 ? (
+          <EmptyState
+            title="No synchronization runs recorded"
+            description="Trigger a manual, backfill, or reconciliation run above to ingest and normalize external records."
+          />
+        ) : (
+          <TableWrap>
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>Mode &amp; Resource</th>
+                  <th>Status</th>
+                  <th>Processed / Dedup / DLQ</th>
+                  <th>Cursor</th>
+                  <th>Correlation ID</th>
+                </tr>
+              </thead>
+              <tbody>
+                {runs.map((r) => (
+                  <tr key={r.id}>
+                    <td>
+                      <div className="mono cell-primary">
+                        {r.external_resource} &rarr; {r.canonical_entity_type}
+                      </div>
+                      <div className="cell-muted" style={{ marginTop: 2 }}>
+                        mode: <span className="mono">{r.mode}</span>
+                      </div>
+                    </td>
+                    <td>
+                      <StatusBadge tone={statusTone(r.status)} dot>
+                        {r.status}
+                      </StatusBadge>
+                    </td>
+                    <td className="mono">
+                      <span>{r.events_processed}</span>
+                      <span className="cell-muted"> / </span>
+                      <span>{r.events_deduplicated}</span>
+                      <span className="cell-muted"> / </span>
+                      <span
+                        style={{
+                          color:
+                            r.events_dead_lettered > 0
+                              ? "var(--danger)"
+                              : undefined,
+                          fontWeight: r.events_dead_lettered > 0 ? 600 : 400,
+                        }}
+                      >
+                        {r.events_dead_lettered}
+                      </span>
+                    </td>
+                    <td className="mono cell-muted">{r.cursor_after || "—"}</td>
+                    <td className="mono cell-muted cell-wrap">
+                      {r.correlation_id}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </TableWrap>
+        )}
+      </SectionCard>
+
+      <SectionCard
+        title="Sync Events & Dead-Letter Queue"
+        count={events.length}
+        subtitle="Inspect per-record ingestion attempts and replay retrying or dead-lettered events."
+        actions={
           <select
+            aria-label="Filter sync events by status"
             className="select"
             style={{ width: 200 }}
             value={statusFilter}
@@ -277,64 +362,73 @@ export default function SynchronizationActivityPage() {
             <option value="loop_prevented">loop_prevented</option>
             <option value="pending">pending</option>
           </select>
-        </div>
-
-        {events.length === 0 ? (
-          <div style={{ color: "var(--muted)" }}>No sync events match the current filter.</div>
+        }
+      >
+        {loading && events.length === 0 ? (
+          <LoadingState label="Loading sync events..." />
+        ) : events.length === 0 ? (
+          <EmptyState
+            title="No sync events match this filter"
+            description={
+              statusFilter
+                ? `No events currently have status "${statusFilter}". Clear the status filter to inspect all events.`
+                : "Events will appear here after synchronization runs or inbound webhooks are processed."
+            }
+          />
         ) : (
-          <table className="table">
-            <thead>
-              <tr>
-                <th>Record</th>
-                <th>Mode</th>
-                <th>Status</th>
-                <th>Attempts / Replays</th>
-                <th>Last Error</th>
-                <th>Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {events.map((ev) => (
-                <tr key={ev.id}>
-                  <td className="mono">
-                    {ev.external_resource}:{ev.external_record_id}
-                  </td>
-                  <td className="mono">{ev.source_mode}</td>
-                  <td>
-                    <span
-                      className={`badge ${
-                        ev.status === "processed" || ev.status === "loop_prevented"
-                          ? "badge-ok"
-                          : ev.status === "dead_lettered"
-                            ? "badge-danger"
-                            : "badge-warn"
-                      }`}
-                    >
-                      {ev.status}
-                    </span>
-                  </td>
-                  <td className="mono">
-                    {ev.attempt_count}/{ev.max_attempts} (replays: {ev.replay_count})
-                  </td>
-                  <td style={{ fontSize: 12, color: "var(--muted)" }}>
-                    {ev.last_error_message || "-"}
-                  </td>
-                  <td>
-                    {(ev.status === "dead_lettered" || ev.status === "retrying") && (
-                      <button
-                        className="btn"
-                        onClick={() => handleReplay(ev.id)}
-                      >
-                        Replay
-                      </button>
-                    )}
-                  </td>
+          <TableWrap>
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>Record</th>
+                  <th>Mode</th>
+                  <th>Status</th>
+                  <th>Attempts / Replays</th>
+                  <th>Last Error</th>
+                  <th>Actions</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {events.map((ev) => (
+                  <tr key={ev.id}>
+                    <td className="mono cell-primary">
+                      {ev.external_resource}:{ev.external_record_id}
+                    </td>
+                    <td className="mono">{ev.source_mode}</td>
+                    <td>
+                      <StatusBadge tone={statusTone(ev.status)} dot>
+                        {ev.status}
+                      </StatusBadge>
+                    </td>
+                    <td className="mono">
+                      {ev.attempt_count}/{ev.max_attempts}
+                      <span className="cell-muted">
+                        {" "}
+                        (replays: {ev.replay_count})
+                      </span>
+                    </td>
+                    <td className="cell-muted cell-wrap">
+                      {ev.last_error_message || "—"}
+                    </td>
+                    <td>
+                      {(ev.status === "dead_lettered" ||
+                        ev.status === "retrying") && (
+                        <Button
+                          size="sm"
+                          loading={replayingId === ev.id}
+                          onClick={() => handleReplay(ev.id)}
+                        >
+                          Replay
+                        </Button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </TableWrap>
         )}
-      </div>
+      </SectionCard>
     </div>
   );
 }

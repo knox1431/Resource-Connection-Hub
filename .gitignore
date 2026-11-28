@@ -23,6 +23,8 @@ npm-debug.log*
 .local/
 *.pem
 *.key
+frappe_api_keys.csv
+*api_keys*
 
 # OS / Editor
 .DS_Store

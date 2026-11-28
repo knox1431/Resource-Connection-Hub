@@ -28,6 +28,11 @@ from app.modules.auth_manager.schemas import (
     OAuthStartResponse,
     StoreCredentialRequest,
 )
+from app.modules.connector_registry.models import ConnectorManifest
+from app.modules.integration_engine.adapters import (
+    get_provider_adapter,
+    resolve_adapter_for_connector_key,
+)
 from app.modules.integration_engine.models import IntegrationConnection, IntegrationDefinition
 from app.modules.integration_engine.ssrf import validate_outbound_url
 
@@ -162,7 +167,29 @@ def store_or_rotate_credentials(
     payload: StoreCredentialRequest,
 ) -> CredentialSummaryResponse:
     conn = _get_connection(db, ctx.organization_id, connection_id)
+    manifest = db.get(ConnectorManifest, conn.connector_manifest_id)
+    explicit_adapter = (
+        get_provider_adapter(manifest.connector_key) if manifest is not None else None
+    )
     method = conn.auth_method
+
+    if explicit_adapter is not None and method in ("api_key", "bearer_token", "basic"):
+        cred_check = explicit_adapter.validate_credentials(
+            auth_method=method,
+            credential_payload=payload.model_dump(exclude_none=True),
+            extra_config=conn.extra_config,
+        )
+        if not cred_check.valid:
+            raise RCHError(
+                status_code=400,
+                error_category="validation_error",
+                code="adapter_credentials_invalid",
+                message="; ".join(cred_check.errors),
+                details={
+                    "adapter_key": explicit_adapter.adapter_key(),
+                    "errors": cred_check.errors,
+                },
+            )
 
     secret_dict: dict[str, Any] = {}
     safe_meta: dict[str, Any] = {}
@@ -178,10 +205,16 @@ def store_or_rotate_credentials(
                 message="api_key is required for api_key authentication.",
             )
         secret_dict = {"api_key": payload.api_key}
+        if payload.api_secret or payload.password:
+            secret_dict["api_secret"] = payload.api_secret or payload.password
+        if payload.username:
+            secret_dict["username"] = payload.username
         safe_meta = {
             "api_key_in": payload.api_key_in,
             "api_key_header": payload.api_key_header,
             "api_key_query_param": payload.api_key_query_param or "api_key",
+            "has_api_secret": bool(payload.api_secret or payload.password),
+            "username": payload.username,
         }
     elif method == "bearer_token":
         if not payload.bearer_token:
@@ -752,25 +785,19 @@ def resolve_auth_material(
     secrets_dict = decrypt_secret_dict(
         cred.encrypted_payload, key_version=cred.encryption_key_version
     )
-    headers: dict[str, str] = {}
-    query_params: dict[str, str] = {}
-
-    if cred.auth_method == "api_key":
-        if cred.metadata_safe.get("api_key_in") == "query":
-            param_name = str(cred.metadata_safe.get("api_key_query_param") or "api_key")
-            query_params[param_name] = secrets_dict["api_key"]
-        else:
-            header_name = str(cred.metadata_safe.get("api_key_header") or "X-API-Key")
-            headers[header_name] = secrets_dict["api_key"]
-    elif cred.auth_method == "bearer_token":
-        headers["Authorization"] = f"Bearer {secrets_dict['bearer_token']}"
-    elif cred.auth_method == "basic":
-        raw = f"{secrets_dict['username']}:{secrets_dict['password']}".encode("utf-8")
-        headers["Authorization"] = f"Basic {base64.b64encode(raw).decode('ascii')}"
-    elif cred.auth_method in ("oauth2_auth_code_pkce", "oauth2_client_credentials"):
-        headers["Authorization"] = f"Bearer {secrets_dict['access_token']}"
-
-    return headers, query_params
+    conn = db.get(IntegrationConnection, connection_id)
+    manifest = db.get(ConnectorManifest, conn.connector_manifest_id) if conn is not None else None
+    adapter = (
+        resolve_adapter_for_connector_key(manifest.connector_key)
+        if manifest is not None
+        else resolve_adapter_for_connector_key("generic-rest")
+    )
+    return adapter.build_auth_headers_and_query(
+        auth_method=cred.auth_method,
+        secrets_dict=secrets_dict,
+        metadata_safe=cred.metadata_safe,
+        extra_config=conn.extra_config if conn is not None else {},
+    )
 
 
 def run_connection_health_check(
@@ -808,7 +835,51 @@ def run_connection_health_check(
                     res = next((r for r in active_def.resources if r.get("method") == "GET"), None)
                 if res:
                     probe_path = str(res["path"])
-        probe_path = probe_path or "/health"
+        manifest = db.get(ConnectorManifest, conn.connector_manifest_id)
+        adapter = (
+            resolve_adapter_for_connector_key(manifest.connector_key)
+            if manifest is not None
+            else resolve_adapter_for_connector_key("generic-rest")
+        )
+        if adapter.adapter_key() == "odoo-ims":
+            healthy, http_status, err_cat, msg = adapter.execute_health_check(  # type: ignore[attr-defined]
+                base_url=conn.base_url,
+                auth_headers=auth_headers,
+                extra_config=conn.extra_config,
+                timeout_seconds=float(conn.timeout_seconds),
+                allow_test_provider_host=conn.is_test_provider,
+            )
+            err_msg = None if healthy else msg
+            conn.health_status = "healthy" if healthy else "unhealthy"
+            conn.last_health_check_at = checked_at
+            conn.last_error_message = err_msg
+            if healthy and conn.status == "error":
+                conn.status = "active"
+            elif not healthy:
+                conn.status = "error"
+            record_audit_event(
+                db,
+                organization_id=ctx.organization_id,
+                actor_user_id=ctx.user_id,
+                connection_id=conn.id,
+                operation="auth_manager.connection.health_check",
+                result="success" if healthy else "failure",
+                error_category=err_cat,
+                message=f"Odoo JSON-RPC health check: {msg}",
+                details={"probe_path": "/jsonrpc", "http_status": http_status},
+            )
+            db.commit()
+            return HealthCheckResponse(
+                connection_id=conn.id,
+                healthy=healthy,
+                health_status=conn.health_status,
+                http_status=http_status,
+                error_category=err_cat,
+                message=msg,
+                checked_at=checked_at,
+            )
+        if not probe_path:
+            probe_path = adapter.resolve_health_probe_path()
         target_url = urljoin(conn.base_url.rstrip("/") + "/", probe_path.lstrip("/"))
         validated = validate_outbound_url(
             target_url,
@@ -822,9 +893,20 @@ def run_connection_health_check(
             resp = client.get(validated, headers=auth_headers, params=auth_query)
 
         healthy = 200 <= resp.status_code < 300
+        err_cat: str | None = None
+        err_msg: str | None = None
+        if not healthy:
+            norm = adapter.normalize_error(
+                status_code=resp.status_code,
+                body_text=resp.text[:500] if resp.text else "",
+                headers={k: v for k, v in resp.headers.items()},
+            )
+            err_cat = norm.error_category
+            err_msg = norm.message
+
         conn.health_status = "healthy" if healthy else "unhealthy"
         conn.last_health_check_at = checked_at
-        conn.last_error_message = None if healthy else f"Health probe returned HTTP {resp.status_code}"
+        conn.last_error_message = None if healthy else err_msg
         if healthy and conn.status == "error":
             conn.status = "active"
         elif not healthy:
@@ -837,7 +919,7 @@ def run_connection_health_check(
             connection_id=conn.id,
             operation="auth_manager.connection.health_check",
             result="success" if healthy else "failure",
-            error_category=None if healthy else ("authentication_error" if resp.status_code in (401, 403) else "upstream_error"),
+            error_category=err_cat,
             message=f"Health probe {probe_path} returned HTTP {resp.status_code}.",
             details={"probe_path": probe_path, "http_status": resp.status_code},
         )
@@ -847,8 +929,8 @@ def run_connection_health_check(
             healthy=healthy,
             health_status=conn.health_status,
             http_status=resp.status_code,
-            error_category=None if healthy else ("authentication_error" if resp.status_code in (401, 403) else "upstream_error"),
-            message=f"Probe {probe_path} returned HTTP {resp.status_code}.",
+            error_category=err_cat,
+            message="Connected" if healthy else (err_msg or f"Probe {probe_path} returned HTTP {resp.status_code}."),
             checked_at=checked_at,
         )
     except RCHError as exc:

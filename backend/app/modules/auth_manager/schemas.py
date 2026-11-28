@@ -10,8 +10,9 @@ from pydantic import BaseModel, Field
 class StoreCredentialRequest(BaseModel):
     """Store or rotate encrypted credentials for a connection. Secrets are NEVER returned."""
 
-    # API key
+    # API key (and optional api_secret / username for providers like ERPNext or Odoo)
     api_key: str | None = None
+    api_secret: str | None = None
     api_key_header: str = "X-API-Key"
     api_key_in: str = Field(default="header", pattern=r"^(header|query)$")
     api_key_query_param: str | None = None

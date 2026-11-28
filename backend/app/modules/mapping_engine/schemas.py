@@ -20,6 +20,9 @@ class TransformType(StrEnum):
     PREFIX = "prefix"
     SUFFIX = "suffix"
     MAP_ENUM = "map_enum"
+    FALSE_TO_NULL = "false_to_null"
+    ARRAY_INDEX = "array_index"
+    ISO_DATETIME = "iso_datetime"
 
 
 class FieldMappingRule(BaseModel):

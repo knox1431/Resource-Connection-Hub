@@ -5,7 +5,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import DateTime, ForeignKey, Index, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Numeric, String, Text, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -39,6 +39,25 @@ class Customer(UUIDPrimaryKeyMixin, TimestampMixin, CanonicalExtensibilityMixin,
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="active")
 
 
+class Contact(UUIDPrimaryKeyMixin, TimestampMixin, CanonicalExtensibilityMixin, Base):
+    __tablename__ = "contacts"
+    __table_args__ = (Index("ix_contacts_org_email", "organization_id", "email"),)
+
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    customer_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("customers.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    first_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    last_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    full_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    email: Mapped[str | None] = mapped_column(String(320), nullable=True)
+    phone: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    job_title: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="active")
+
+
 class Product(UUIDPrimaryKeyMixin, TimestampMixin, CanonicalExtensibilityMixin, Base):
     __tablename__ = "products"
     __table_args__ = (UniqueConstraint("organization_id", "sku", name="uq_product_org_sku"),)
@@ -48,7 +67,11 @@ class Product(UUIDPrimaryKeyMixin, TimestampMixin, CanonicalExtensibilityMixin, 
     )
     sku: Mapped[str] = mapped_column(String(120), nullable=False)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    product_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    uom: Mapped[str | None] = mapped_column(String(64), nullable=True)
     unit_cost: Mapped[Decimal] = mapped_column(Numeric(14, 4), nullable=False, default=Decimal("0"))
+    sales_price: Mapped[Decimal | None] = mapped_column(Numeric(14, 4), nullable=True)
     currency: Mapped[str] = mapped_column(String(16), nullable=False, default="USD")
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="active")
 
@@ -63,6 +86,8 @@ class InventoryLocation(UUIDPrimaryKeyMixin, TimestampMixin, CanonicalExtensibil
     code: Mapped[str] = mapped_column(String(120), nullable=False)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     location_type: Mapped[str] = mapped_column(String(64), nullable=False, default="warehouse")
+    warehouse_code: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    company_code: Mapped[str | None] = mapped_column(String(120), nullable=True)
 
 
 class InventoryBalance(UUIDPrimaryKeyMixin, TimestampMixin, CanonicalExtensibilityMixin, Base):
@@ -85,6 +110,7 @@ class InventoryBalance(UUIDPrimaryKeyMixin, TimestampMixin, CanonicalExtensibili
     on_hand_qty: Mapped[Decimal] = mapped_column(Numeric(14, 4), nullable=False, default=Decimal("0"))
     reserved_qty: Mapped[Decimal] = mapped_column(Numeric(14, 4), nullable=False, default=Decimal("0"))
     available_qty: Mapped[Decimal] = mapped_column(Numeric(14, 4), nullable=False, default=Decimal("0"))
+    uom: Mapped[str | None] = mapped_column(String(64), nullable=True)
     as_of_timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
@@ -173,6 +199,10 @@ class Vendor(UUIDPrimaryKeyMixin, TimestampMixin, CanonicalExtensibilityMixin, B
     vendor_code: Mapped[str] = mapped_column(String(120), nullable=False)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     contact_email: Mapped[str | None] = mapped_column(String(320), nullable=True)
+    phone: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    address: Mapped[str | None] = mapped_column(Text, nullable=True)
+    currency: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    payment_terms: Mapped[str | None] = mapped_column(String(120), nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="active")
 
 
@@ -232,6 +262,31 @@ class PurchaseOrderReference(UUIDPrimaryKeyMixin, TimestampMixin, CanonicalExten
     po_number: Mapped[str] = mapped_column(String(120), nullable=False)
     external_po_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
     status: Mapped[str] = mapped_column(String(64), nullable=False, default="submitted")
+    currency: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    total_amount: Mapped[Decimal | None] = mapped_column(Numeric(14, 4), nullable=True)
+    approval_status: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    expected_delivery_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    company_code: Mapped[str | None] = mapped_column(String(120), nullable=True)
+
+
+class PurchaseOrderLine(UUIDPrimaryKeyMixin, TimestampMixin, CanonicalExtensibilityMixin, Base):
+    __tablename__ = "purchase_order_lines"
+
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    purchase_order_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("purchase_order_references.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    product_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("products.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    sku: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    quantity: Mapped[Decimal] = mapped_column(Numeric(14, 4), nullable=False, default=Decimal("0"))
+    uom: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    unit_price: Mapped[Decimal] = mapped_column(Numeric(14, 4), nullable=False, default=Decimal("0"))
+    line_total: Mapped[Decimal] = mapped_column(Numeric(14, 4), nullable=False, default=Decimal("0"))
 
 
 class GoodsReceipt(UUIDPrimaryKeyMixin, TimestampMixin, CanonicalExtensibilityMixin, Base):
@@ -248,9 +303,33 @@ class GoodsReceipt(UUIDPrimaryKeyMixin, TimestampMixin, CanonicalExtensibilityMi
         UUID(as_uuid=True), ForeignKey("inventory_locations.id", ondelete="SET NULL"), nullable=True, index=True
     )
     receipt_number: Mapped[str] = mapped_column(String(120), nullable=False)
+    external_receipt_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
     status: Mapped[str] = mapped_column(String(64), nullable=False, default="received")
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    company_code: Mapped[str | None] = mapped_column(String(120), nullable=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class GoodsReceiptLine(UUIDPrimaryKeyMixin, TimestampMixin, CanonicalExtensibilityMixin, Base):
+    __tablename__ = "goods_receipt_lines"
+
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    goods_receipt_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("goods_receipts.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    purchase_order_line_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("purchase_order_lines.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    product_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("products.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    sku: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    received_quantity: Mapped[Decimal] = mapped_column(Numeric(14, 4), nullable=False, default=Decimal("0"))
+    accepted_quantity: Mapped[Decimal | None] = mapped_column(Numeric(14, 4), nullable=True)
+    rejected_quantity: Mapped[Decimal | None] = mapped_column(Numeric(14, 4), nullable=True)
+    uom: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
 class ExternalRecordLink(UUIDPrimaryKeyMixin, TimestampMixin, Base):
@@ -281,3 +360,86 @@ class ExternalRecordLink(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     provider_reference: Mapped[str | None] = mapped_column(String(512), nullable=True)
     last_synced_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     last_synced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+IDENTITY_AMBIGUITY_STATUSES: tuple[str, ...] = (
+    "open",
+    "linked",
+    "created_new",
+    "dismissed",
+)
+
+IDENTITY_AMBIGUITY_ENTITY_TYPES: tuple[str, ...] = (
+    "customer",
+    "contact",
+    "product",
+    "vendor",
+    "inventory_location",
+    "inventory_balance",
+    "sales_order",
+    "purchase_order_reference",
+    "purchase_order_line",
+    "goods_receipt",
+    "goods_receipt_line",
+)
+
+IDENTITY_AMBIGUITY_REASONS: tuple[str, ...] = (
+    "unverified_email_match",
+    "ambiguous_email_match",
+    "ambiguous_name_match",
+    "ambiguous_sku_match",
+    "ambiguous_vendor_code_match",
+    "cross_provider_candidate_conflict",
+    "manual_review_required",
+)
+
+
+class IdentityAmbiguity(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """Persists unresolved or manually reviewed cross-provider identity ambiguities."""
+
+    __tablename__ = "identity_ambiguities"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('open', 'linked', 'created_new', 'dismissed')",
+            name="ck_identity_ambiguities_status",
+        ),
+        CheckConstraint(
+            "canonical_entity_type IN ("
+            "'customer', 'contact', 'product', 'vendor', "
+            "'inventory_location', 'inventory_balance', 'sales_order', "
+            "'purchase_order_reference', 'purchase_order_line', "
+            "'goods_receipt', 'goods_receipt_line'"
+            ")",
+            name="ck_identity_ambiguities_entity_type",
+        ),
+        Index(
+            "uq_identity_ambiguity_open_record",
+            "organization_id",
+            "connection_id",
+            "external_resource",
+            "external_record_id",
+            unique=True,
+            postgresql_where=text("status = 'open'"),
+        ),
+        Index("ix_identity_ambiguities_org_status", "organization_id", "status"),
+    )
+
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    connection_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("integration_connections.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    canonical_entity_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    external_resource: Mapped[str] = mapped_column(String(120), nullable=False)
+    external_record_id: Mapped[str] = mapped_column(String(256), nullable=False)
+    candidate_entity_ids: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
+    incoming_payload_summary: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    match_reason: Mapped[str] = mapped_column(String(120), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="open")
+    resolved_canonical_entity_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    resolved_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    resolution_reason: Mapped[str | None] = mapped_column(Text, nullable=True)

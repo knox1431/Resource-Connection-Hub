@@ -148,3 +148,277 @@ def test_source_of_truth_conflict_and_protected_inventory_overwrite_guard(
     assert resolved.status_code == 200
     assert resolved.json()["status"] == "resolved"
     assert resolved.json()["resolved_value"] == 14
+
+
+def test_sync_engine_enforces_ownership_policies_and_protects_inventory_and_orders(
+    client: TestClient, test_provider_url: str
+) -> None:
+    from unittest.mock import patch
+    from app.core.database import get_session_factory
+    from app.modules.canonical_model.models import InventoryBalance, SalesOrder
+    from app.modules.sync_engine.service import enqueue_sync_event, process_sync_event
+    from tests.conftest import auth_headers, register_tenant
+
+    headers_a, conn_ims = _create_conn_and_active_def(
+        client, test_provider_url, auth_method="api_key", conn_name="Sync Auth IMS"
+    )
+    org_id = uuid.UUID(
+        client.get("/api/v1/auth/me", headers=headers_a).json()["active_organization"]["id"]
+    )
+    manifests = client.get("/api/v1/connectors", headers=headers_a).json()
+    conn_erp = client.post(
+        "/api/v1/connections",
+        headers=headers_a,
+        json={
+            "connector_manifest_id": manifests[0]["id"],
+            "name": "Sync Secondary ERP",
+            "auth_method": "api_key",
+            "base_url": test_provider_url,
+        },
+    ).json()["id"]
+
+    # Configure authoritative_source for inventory_balance.* -> conn_ims
+    assert (
+        client.put(
+            "/api/v1/ownership/policies",
+            headers=headers_a,
+            json={
+                "entity_type": "inventory_balance",
+                "field_name": "*",
+                "strategy": "authoritative_source",
+                "authoritative_connection_id": conn_ims,
+            },
+        ).status_code
+        == 200
+    )
+    # Configure safe_lww for customer.name
+    assert (
+        client.put(
+            "/api/v1/ownership/policies",
+            headers=headers_a,
+            json={
+                "entity_type": "customer",
+                "field_name": "name",
+                "strategy": "safe_lww",
+            },
+        ).status_code
+        == 200
+    )
+
+    SessionLocal = get_session_factory()
+    now = datetime.now(timezone.utc)
+    with SessionLocal() as db:
+        # 1. Initial IMS inventory balance creation (10 on hand, 2 reserved, 8 available)
+        ev1, _ = enqueue_sync_event(
+            db,
+            organization_id=org_id,
+            connection_id=uuid.UUID(conn_ims),
+            sync_run_id=None,
+            source_mode="manual",
+            external_resource="inventory",
+            canonical_entity_type="inventory_balance",
+            external_record_id="INV-SYNC-1",
+            dedup_key="inv-sync-1",
+            payload={
+                "product_ext_id": "SKU-OWN-1",
+                "location_code": "WH-MAIN",
+                "on_hand_qty": 10,
+                "reserved_qty": 2,
+                "available_qty": 8,
+            },
+        )
+        db.commit()
+        assert process_sync_event(db, organization_id=org_id, sync_event_id=ev1.id).status == "processed"
+
+        # 2. Authoritative IMS update -> applied (15 on hand, 3 reserved, 12 available)
+        ev2, _ = enqueue_sync_event(
+            db,
+            organization_id=org_id,
+            connection_id=uuid.UUID(conn_ims),
+            sync_run_id=None,
+            source_mode="manual",
+            external_resource="inventory",
+            canonical_entity_type="inventory_balance",
+            external_record_id="INV-SYNC-1",
+            dedup_key="inv-sync-2",
+            payload={
+                "product_ext_id": "SKU-OWN-1",
+                "location_code": "WH-MAIN",
+                "on_hand_qty": 15,
+                "reserved_qty": 3,
+                "available_qty": 12,
+            },
+        )
+        db.commit()
+        assert process_sync_event(db, organization_id=org_id, sync_event_id=ev2.id).status == "processed"
+
+        bal = db.query(InventoryBalance).filter(InventoryBalance.organization_id == org_id).one()
+        assert float(bal.on_hand_qty) == 15.0
+        assert float(bal.available_qty) == 12.0
+
+        # 3. Non-authoritative ERP update -> conflicts queued, existing quantities preserved!
+        ev3, _ = enqueue_sync_event(
+            db,
+            organization_id=org_id,
+            connection_id=uuid.UUID(conn_erp),
+            sync_run_id=None,
+            source_mode="manual",
+            external_resource="inventory",
+            canonical_entity_type="inventory_balance",
+            external_record_id="INV-SYNC-1-ERP",
+            dedup_key="inv-sync-3",
+            payload={
+                "product_ext_id": "SKU-OWN-1",
+                "location_code": "WH-MAIN",
+                "on_hand_qty": 999,
+                "reserved_qty": 0,
+                "available_qty": 999,
+            },
+        )
+        db.commit()
+        assert process_sync_event(db, organization_id=org_id, sync_event_id=ev3.id).status == "processed"
+
+        db.refresh(bal)
+        assert float(bal.on_hand_qty) == 15.0
+        assert float(bal.reserved_qty) == 3.0
+        assert float(bal.available_qty) == 12.0
+
+        # 4. Duplicate/different-key identical incoming conflict from ERP does NOT duplicate open conflict
+        ev3_dup, _ = enqueue_sync_event(
+            db,
+            organization_id=org_id,
+            connection_id=uuid.UUID(conn_erp),
+            sync_run_id=None,
+            source_mode="manual",
+            external_resource="inventory",
+            canonical_entity_type="inventory_balance",
+            external_record_id="INV-SYNC-1-ERP-RETRY",
+            dedup_key="inv-sync-3-retry",
+            payload={
+                "product_ext_id": "SKU-OWN-1",
+                "location_code": "WH-MAIN",
+                "on_hand_qty": 999,
+                "reserved_qty": 0,
+                "available_qty": 999,
+            },
+        )
+        db.commit()
+        process_sync_event(db, organization_id=org_id, sync_event_id=ev3_dup.id)
+
+        # 5. SalesOrder with NO ownership policy: protected fields STILL queue conflict on overwrite!
+        so1, _ = enqueue_sync_event(
+            db,
+            organization_id=org_id,
+            connection_id=uuid.UUID(conn_ims),
+            sync_run_id=None,
+            source_mode="manual",
+            external_resource="sales_orders",
+            canonical_entity_type="sales_order",
+            external_record_id="SO-OWN-1",
+            dedup_key="so-own-1",
+            payload={"order_number": "SO-OWN-1", "status": "confirmed", "total_amount": 250.0, "currency": "USD"},
+        )
+        db.commit()
+        process_sync_event(db, organization_id=org_id, sync_event_id=so1.id)
+
+        so2, _ = enqueue_sync_event(
+            db,
+            organization_id=org_id,
+            connection_id=uuid.UUID(conn_erp),
+            sync_run_id=None,
+            source_mode="manual",
+            external_resource="sales_orders",
+            canonical_entity_type="sales_order",
+            external_record_id="SO-OWN-1-ERP",
+            dedup_key="so-own-2",
+            payload={"order_number": "SO-OWN-1", "status": "cancelled", "total_amount": 1.0, "currency": "USD"},
+        )
+        db.commit()
+        process_sync_event(db, organization_id=org_id, sync_event_id=so2.id)
+        so = db.query(SalesOrder).filter(SalesOrder.organization_id == org_id, SalesOrder.order_number == "SO-OWN-1").one()
+        assert so.status == "confirmed"
+        assert float(so.total_amount) == 250.0
+
+        # 6. Safe-LWW on Customer.name: newer reliable timestamp applies; missing policy on Product.name applies
+        c1, _ = enqueue_sync_event(
+            db,
+            organization_id=org_id,
+            connection_id=uuid.UUID(conn_ims),
+            sync_run_id=None,
+            source_mode="manual",
+            external_resource="customers",
+            canonical_entity_type="customer",
+            external_record_id="CUST-LWW-1",
+            dedup_key="cust-lww-1",
+            payload={"name": "Alpha Co", "updated_at": (now - timedelta(minutes=10)).isoformat()},
+        )
+        db.commit()
+        process_sync_event(db, organization_id=org_id, sync_event_id=c1.id)
+
+        c2, _ = enqueue_sync_event(
+            db,
+            organization_id=org_id,
+            connection_id=uuid.UUID(conn_ims),
+            sync_run_id=None,
+            source_mode="manual",
+            external_resource="customers",
+            canonical_entity_type="customer",
+            external_record_id="CUST-LWW-1",
+            dedup_key="cust-lww-2",
+            payload={"name": "Alpha Co Updated", "updated_at": now.isoformat()},
+        )
+        db.commit()
+        process_sync_event(db, organization_id=org_id, sync_event_id=c2.id)
+
+        # 7. Transaction rollback integrity: error mid-upsert rolls back conflicts & canonical edits
+        ev_fail, _ = enqueue_sync_event(
+            db,
+            organization_id=org_id,
+            connection_id=uuid.UUID(conn_erp),
+            sync_run_id=None,
+            source_mode="manual",
+            external_resource="inventory",
+            canonical_entity_type="inventory_balance",
+            external_record_id="INV-SYNC-FAIL",
+            dedup_key="inv-sync-fail",
+            payload={
+                "product_ext_id": "SKU-OWN-1",
+                "location_code": "WH-MAIN",
+                "on_hand_qty": 777,
+                "reserved_qty": 0,
+                "available_qty": 777,
+            },
+        )
+        db.commit()
+        with patch("app.modules.sync_engine.service.IdempotencyRecord", side_effect=RuntimeError("boom")):
+            failed_res = process_sync_event(db, organization_id=org_id, sync_event_id=ev_fail.id)
+            assert failed_res.status == "dead_lettered"
+        db.refresh(bal)
+        assert float(bal.on_hand_qty) == 15.0
+
+    # Verify deduplicated open conflicts (3 for inventory_balance + 2 for sales_order = 5, no 777 or duplicate 999)
+    open_list = client.get("/api/v1/ownership/conflicts?status=open", headers=headers_a).json()
+    assert len(open_list) == 5
+    assert all(c["incoming_value"] != 777 for c in open_list)
+
+    # Tenant isolation: Tenant B cannot see or resolve Tenant A's conflicts
+    other = register_tenant(client, org_name="Other Isolated Sync Org")
+    headers_b = auth_headers(other["access_token"], other["active_organization"]["id"])
+    assert client.get("/api/v1/ownership/conflicts", headers=headers_b).json() == []
+    assert (
+        client.post(
+            f"/api/v1/ownership/conflicts/{open_list[0]['id']}/resolve",
+            headers=headers_b,
+            json={"resolution_action": "keep_existing"},
+        ).status_code
+        == 404
+    )
+
+    # Resolve one conflict manually
+    res_ok = client.post(
+        f"/api/v1/ownership/conflicts/{open_list[0]['id']}/resolve",
+        headers=headers_a,
+        json={"resolution_action": "accept_incoming"},
+    )
+    assert res_ok.status_code == 200
+    assert res_ok.json()["status"] == "resolved"

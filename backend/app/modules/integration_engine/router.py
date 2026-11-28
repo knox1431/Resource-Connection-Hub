@@ -13,6 +13,8 @@ from app.core.security import (
     get_tenant_context,
     require_roles,
 )
+from typing import Any
+
 from app.modules.integration_engine import service
 from app.modules.integration_engine.schemas import (
     ConnectionResponse,
@@ -22,9 +24,43 @@ from app.modules.integration_engine.schemas import (
     ExecuteRequestResponse,
     ImportOpenAPIRequest,
     IntegrationDefinitionResponse,
+    ProviderAdapterSummaryResponse,
+    ValidateAdapterConfigRequest,
+    ValidateAdapterConfigResponse,
 )
 
 router = APIRouter(tags=["Connections & Generic Integration Engine"])
+
+
+@router.get(
+    "/api/v1/integrations/adapters",
+    response_model=list[ProviderAdapterSummaryResponse],
+)
+def list_adapters(
+    _ctx: TenantContext = Depends(get_tenant_context),
+) -> list[ProviderAdapterSummaryResponse]:
+    return service.list_registered_adapters()
+
+
+@router.get("/api/v1/integrations/adapters/{adapter_key}/readiness")
+def get_adapter_readiness(
+    adapter_key: str,
+    _ctx: TenantContext = Depends(get_tenant_context),
+) -> dict[str, Any]:
+    return service.get_adapter_readiness_report(adapter_key)
+
+
+@router.post(
+    "/api/v1/integrations/adapters/{adapter_key}/validate-config",
+    response_model=ValidateAdapterConfigResponse,
+)
+def validate_adapter_config(
+    adapter_key: str,
+    payload: ValidateAdapterConfigRequest,
+    ctx: TenantContext = Depends(require_roles(*ADMIN_ROLES)),
+    db: Session = Depends(get_db),
+) -> ValidateAdapterConfigResponse:
+    return service.validate_adapter_configuration(db, ctx, adapter_key, payload)
 
 
 @router.post(
@@ -83,6 +119,20 @@ def import_openapi(
     db: Session = Depends(get_db),
 ) -> IntegrationDefinitionResponse:
     return service.import_openapi_definition(db, ctx, connection_id, payload)
+
+
+@router.post(
+    "/api/v1/connections/{connection_id}/definitions/from-adapter",
+    response_model=IntegrationDefinitionResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_definition_from_adapter(
+    connection_id: uuid.UUID,
+    activate: bool = True,
+    ctx: TenantContext = Depends(require_roles(*ADMIN_ROLES)),
+    db: Session = Depends(get_db),
+) -> IntegrationDefinitionResponse:
+    return service.create_definition_from_adapter(db, ctx, connection_id, activate=activate)
 
 
 @router.get(
