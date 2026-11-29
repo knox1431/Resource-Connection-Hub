@@ -21,8 +21,17 @@ def test_worker_tenant_validation_and_scheduler_outbox_dispatch(
     )
     org_id = uuid.UUID(headers["X-Organization-ID"])
 
+    from tests.conftest import ensure_test_field_mapping
+
     db = get_session_factory()()
     try:
+        ensure_test_field_mapping(
+            db,
+            organization_id=org_id,
+            connection_id=conn_id,
+            external_resource="customers",
+            canonical_entity_type="customer",
+        )
         ev, _ = enqueue_sync_event(
             db,
             organization_id=org_id,

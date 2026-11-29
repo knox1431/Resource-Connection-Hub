@@ -79,8 +79,17 @@ class WebhookIngestResponse(BaseModel):
     deduplicated: bool
     event_id: uuid.UUID | None
     status: str
+    events_enqueued: int = 1
+    event_ids: list[uuid.UUID] = Field(default_factory=list)
     delivery_guarantee: str = "at_least_once_with_idempotent_deduplication"
     correlation_id: str
+
+
+class CreateWebhookSubscriptionRequest(BaseModel):
+    event_types: list[str] = Field(min_length=1)
+    target_url: str = Field(min_length=1, max_length=1024)
+    hubspot_app_id: str | None = Field(default=None, max_length=128)
+    hubspot_developer_api_key: str | None = Field(default=None, max_length=512)
 
 
 class SyncCheckpointResponse(BaseModel):

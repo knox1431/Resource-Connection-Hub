@@ -66,7 +66,7 @@ def publish_sync_message(
     correlation_id: str,
     organization_id: str,
 ) -> None:
-    """Publish a durable tenant-scoped message to RabbitMQ."""
+    """Publish a durable tenant-scoped message to RabbitMQ with publisher confirms."""
     settings = get_settings()
     params = pika.URLParameters(settings.rabbitmq_url)
     params.socket_timeout = 5
@@ -74,11 +74,13 @@ def publish_sync_message(
     try:
         ch = conn.channel()
         declare_sync_topology(ch)
+        ch.confirm_delivery()
         body = json.dumps(payload).encode("utf-8")
         ch.basic_publish(
             exchange=SYNC_EXCHANGE,
             routing_key=SYNC_ROUTING_KEY,
             body=body,
+            mandatory=True,
             properties=pika.BasicProperties(
                 delivery_mode=2,  # persistent
                 content_type="application/json",

@@ -12,12 +12,14 @@ import {
   Button,
   CollapsiblePanel,
   EmptyState,
+  FormField,
   LoadingState,
   PageHeader,
   SectionCard,
   StatusBadge,
   TableWrap,
 } from "@/components/ui";
+import { getActiveRole, isOperatorRole } from "@/lib/rbac";
 
 const EXPLICIT_TEMPLATE = [
   {
@@ -164,13 +166,15 @@ export default function CapabilityDiscoveryPage() {
     }
   }
 
+  const canOperate = isOperatorRole(getActiveRole());
   const selectedConn = connections.find((c) => c.id === selectedConnId);
 
   return (
     <div>
       <PageHeader
-        title="Capability discovery"
-        subtitle="Inspect live external metadata schemas or register explicit resource definitions, displaying supported and unsupported operations transparently."
+        eyebrow="Connected Apps"
+        title="Available Features"
+        subtitle="See what records each connected system can read or update."
         actions={
           selectedConnId && (
             <Button
@@ -252,13 +256,19 @@ export default function CapabilityDiscoveryPage() {
               </div>
             </div>
             <div className="form-footer">
-              <Button
-                type="submit"
-                loading={discovering}
-                disabled={!selectedConnId}
-              >
-                Run Live Discovery
-              </Button>
+              {canOperate ? (
+                <Button
+                  type="submit"
+                  loading={discovering}
+                  disabled={!selectedConnId}
+                >
+                  Run Live Discovery
+                </Button>
+              ) : (
+                <span className="cell-muted">
+                  Operator role or higher required to run live discovery.
+                </span>
+              )}
             </div>
           </form>
         )}
@@ -383,12 +393,13 @@ export default function CapabilityDiscoveryPage() {
         )}
       </SectionCard>
 
-      <CollapsiblePanel
-        title="Explicit Resource Definitions (Fallback)"
-        subtitle="Manually declare resources, fields, and supported operations when a provider does not expose live metadata discovery."
-        badge={<StatusBadge tone="neutral">Fallback JSON</StatusBadge>}
-        defaultOpen={false}
-      >
+      {canOperate && (
+        <CollapsiblePanel
+          title="Explicit Resource Definitions (Fallback)"
+          subtitle="Manually declare resources, fields, and supported operations when a provider does not expose live metadata discovery."
+          badge={<StatusBadge tone="neutral">Fallback JSON</StatusBadge>}
+          defaultOpen={false}
+        >
         <form onSubmit={handleSaveExplicit} className="stack">
           <div className="field">
             <label className="label" htmlFor="explicit-json">
@@ -413,7 +424,8 @@ export default function CapabilityDiscoveryPage() {
             </Button>
           </div>
         </form>
-      </CollapsiblePanel>
+        </CollapsiblePanel>
+      )}
     </div>
   );
 }

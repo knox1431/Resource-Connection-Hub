@@ -45,6 +45,14 @@ class AuthTokenResponse(BaseModel):
     organizations: list[OrganizationResponse]
 
 
+class RefreshRequest(BaseModel):
+    refresh_token: str | None = None
+
+
+class LogoutResponse(BaseModel):
+    ok: bool = True
+
+
 class MeResponse(BaseModel):
     user: UserResponse
     active_organization: OrganizationResponse

@@ -2,13 +2,27 @@ from __future__ import annotations
 
 import uuid
 
-from sqlalchemy import select
+import jwt
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
-from app.core.errors import ConflictError, ForbiddenError, UnauthorizedError
-from app.core.security import MemberRole, TenantContext, create_access_token, hash_password, verify_password
+from app.core.config import get_settings
+from app.core.database import utcnow
+from app.core.errors import ConflictError, ForbiddenError, RCHError, UnauthorizedError
+from app.core.messaging import get_redis_client
+from app.core.security import (
+    MemberRole,
+    TenantContext,
+    create_access_token,
+    create_refresh_token,
+    decode_refresh_token,
+    hash_password,
+    hash_refresh_token,
+    verify_password,
+    verify_refresh_token_hash,
+)
 from app.modules.audit.service import record_audit_event
-from app.modules.identity.models import Membership, Organization, User
+from app.modules.identity.models import Membership, Organization, User, UserRefreshToken
 from app.modules.identity.schemas import (
     AddMembershipRequest,
     AuthTokenResponse,
@@ -46,7 +60,58 @@ def _list_user_orgs(db: Session, user_id: uuid.UUID) -> list[OrganizationRespons
     ]
 
 
-def register_user_and_org(db: Session, payload: RegisterRequest) -> AuthTokenResponse:
+def _issue_refresh_token_record(
+    db: Session,
+    *,
+    user: User,
+    default_organization_id: uuid.UUID,
+    family_id: uuid.UUID | None = None,
+) -> tuple[str, str]:
+    fam = family_id or uuid.uuid4()
+    raw_refresh, token_jti, expires_at = create_refresh_token(
+        user_id=user.id,
+        email=user.email,
+        default_organization_id=default_organization_id,
+        family_id=fam,
+    )
+    row = UserRefreshToken(
+        user_id=user.id,
+        family_id=fam,
+        jti=token_jti,
+        token_hash=hash_refresh_token(raw_refresh),
+        expires_at=expires_at,
+    )
+    db.add(row)
+    return raw_refresh, token_jti
+
+
+def _enforce_refresh_rate_limit(client_key: str) -> None:
+    settings = get_settings()
+    limit = max(1, settings.rch_refresh_rate_limit_rpm)
+    try:
+        client = get_redis_client()
+        bucket = int(utcnow().timestamp() // 60)
+        key = f"rch:auth:refresh_rl:{client_key}:{bucket}"
+        count = client.incr(key)
+        if count == 1:
+            client.expire(key, 65)
+        if count > limit:
+            raise RCHError(
+                status_code=429,
+                error_category="rate_limited",
+                code="refresh_rate_limited",
+                message="Too many token refresh attempts. Please wait a moment and try again.",
+            )
+    except RCHError:
+        raise
+    except Exception:
+        # Fail open if Redis is unavailable (e.g. unit tests without Redis)
+        return
+
+
+def register_user_and_org(
+    db: Session, payload: RegisterRequest
+) -> tuple[AuthTokenResponse, str]:
     existing_user = db.execute(
         select(User).where(User.email == payload.email.lower())
     ).scalar_one_or_none()
@@ -97,17 +162,24 @@ def register_user_and_org(db: Session, payload: RegisterRequest) -> AuthTokenRes
         email=user.email,
         default_organization_id=org.id,
     )
-    return AuthTokenResponse(
-        access_token=token,
-        user=UserResponse(
-            id=user.id, email=user.email, full_name=user.full_name, is_active=user.is_active
+    raw_refresh, _ = _issue_refresh_token_record(
+        db, user=user, default_organization_id=org.id
+    )
+    db.commit()
+    return (
+        AuthTokenResponse(
+            access_token=token,
+            user=UserResponse(
+                id=user.id, email=user.email, full_name=user.full_name, is_active=user.is_active
+            ),
+            active_organization=orgs[0],
+            organizations=orgs,
         ),
-        active_organization=orgs[0],
-        organizations=orgs,
+        raw_refresh,
     )
 
 
-def login_user(db: Session, payload: LoginRequest) -> AuthTokenResponse:
+def login_user(db: Session, payload: LoginRequest) -> tuple[AuthTokenResponse, str]:
     user = db.execute(
         select(User).where(User.email == payload.email.lower(), User.is_active.is_(True))
     ).scalar_one_or_none()
@@ -128,21 +200,181 @@ def login_user(db: Session, payload: LoginRequest) -> AuthTokenResponse:
         message="User signed in.",
         details={"email": user.email},
     )
-    db.commit()
 
     token = create_access_token(
         user_id=user.id,
         email=user.email,
         default_organization_id=active_org.id,
     )
-    return AuthTokenResponse(
-        access_token=token,
-        user=UserResponse(
-            id=user.id, email=user.email, full_name=user.full_name, is_active=user.is_active
-        ),
-        active_organization=active_org,
-        organizations=orgs,
+    raw_refresh, _ = _issue_refresh_token_record(
+        db, user=user, default_organization_id=active_org.id
     )
+    db.commit()
+    return (
+        AuthTokenResponse(
+            access_token=token,
+            user=UserResponse(
+                id=user.id, email=user.email, full_name=user.full_name, is_active=user.is_active
+            ),
+            active_organization=active_org,
+            organizations=orgs,
+        ),
+        raw_refresh,
+    )
+
+
+def refresh_user_session(
+    db: Session,
+    raw_refresh_token: str | None,
+    *,
+    client_key: str = "unknown",
+    requested_org_id: str | None = None,
+) -> tuple[AuthTokenResponse, str]:
+    _enforce_refresh_rate_limit(client_key)
+    if not raw_refresh_token or not raw_refresh_token.strip():
+        raise UnauthorizedError("Refresh token is required.")
+
+    claims = decode_refresh_token(raw_refresh_token)
+    try:
+        user_id = uuid.UUID(claims["sub"])
+        token_org_id = uuid.UUID(claims["org_id"])
+        family_id = uuid.UUID(claims["family_id"])
+        jti = str(claims["jti"])
+    except (KeyError, ValueError) as exc:
+        raise UnauthorizedError("Malformed refresh token claims.") from exc
+
+    stored = db.execute(
+        select(UserRefreshToken)
+        .where(UserRefreshToken.jti == jti)
+        .with_for_update()
+    ).scalar_one_or_none()
+
+    if stored is None or not verify_refresh_token_hash(raw_refresh_token, stored.token_hash):
+        raise UnauthorizedError("Invalid refresh token.")
+
+    if stored.user_id != user_id or stored.family_id != family_id:
+        raise UnauthorizedError("Refresh token does not match session owner.")
+
+    now = utcnow()
+    if stored.revoked_at is not None:
+        if stored.revoked_reason == "rotated":
+            # Reuse detected: revoke entire session family atomically
+            db.execute(
+                update(UserRefreshToken)
+                .where(
+                    UserRefreshToken.family_id == stored.family_id,
+                    UserRefreshToken.revoked_at.is_(None),
+                )
+                .values(revoked_at=now, revoked_reason="reuse_detected")
+            )
+            record_audit_event(
+                db,
+                organization_id=token_org_id,
+                actor_user_id=user_id,
+                operation="identity.refresh.reuse_detected",
+                result="error",
+                error_category="authentication_error",
+                message="Refresh token reuse detected; revoked session family.",
+                details={"family_id": str(stored.family_id)},
+            )
+            db.commit()
+        raise UnauthorizedError("Refresh session has been revoked.")
+
+    if stored.expires_at <= now:
+        stored.revoked_at = now
+        stored.revoked_reason = "expired"
+        db.commit()
+        raise UnauthorizedError("Refresh token has expired.")
+
+    user = db.execute(
+        select(User).where(User.id == user_id, User.is_active.is_(True))
+    ).scalar_one_or_none()
+    if user is None:
+        raise UnauthorizedError("Authenticated user account is not active.")
+
+    orgs = _list_user_orgs(db, user.id)
+    if not orgs:
+        raise ForbiddenError("User does not belong to any active organization.")
+
+    active_org = orgs[0]
+    if requested_org_id:
+        try:
+            req_uuid = uuid.UUID(requested_org_id)
+            matched = next((o for o in orgs if o.id == req_uuid), None)
+            if matched is None:
+                raise ForbiddenError(
+                    "You do not have an active membership in the requested organization."
+                )
+            active_org = matched
+        except ValueError:
+            pass
+    else:
+        matched = next((o for o in orgs if o.id == token_org_id), None)
+        if matched is not None:
+            active_org = matched
+
+    new_refresh, new_jti = _issue_refresh_token_record(
+        db,
+        user=user,
+        default_organization_id=active_org.id,
+        family_id=stored.family_id,
+    )
+    stored.revoked_at = now
+    stored.revoked_reason = "rotated"
+    stored.replaced_by_jti = new_jti
+
+    new_access = create_access_token(
+        user_id=user.id,
+        email=user.email,
+        default_organization_id=active_org.id,
+    )
+    db.commit()
+
+    return (
+        AuthTokenResponse(
+            access_token=new_access,
+            user=UserResponse(
+                id=user.id,
+                email=user.email,
+                full_name=user.full_name,
+                is_active=user.is_active,
+            ),
+            active_organization=active_org,
+            organizations=orgs,
+        ),
+        new_refresh,
+    )
+
+
+def logout_user_session(db: Session, raw_refresh_token: str | None) -> None:
+    if not raw_refresh_token or not raw_refresh_token.strip():
+        return
+    settings = get_settings()
+    try:
+        claims = jwt.decode(
+            raw_refresh_token,
+            settings.rch_jwt_secret,
+            algorithms=["HS256"],
+            issuer=settings.rch_jwt_issuer,
+            audience=settings.rch_jwt_audience,
+            options={"verify_exp": False},
+        )
+        if claims.get("token_type") != "refresh":
+            return
+        family_id = uuid.UUID(claims["family_id"])
+    except Exception:
+        return
+
+    now = utcnow()
+    db.execute(
+        update(UserRefreshToken)
+        .where(
+            UserRefreshToken.family_id == family_id,
+            UserRefreshToken.revoked_at.is_(None),
+        )
+        .values(revoked_at=now, revoked_reason="logout")
+    )
+    db.commit()
 
 
 def get_me(db: Session, ctx: TenantContext) -> MeResponse:

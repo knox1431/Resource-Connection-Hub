@@ -44,6 +44,8 @@ def test_db_url() -> str:
         "postgresql+psycopg://rch:rch_dev_password_change_me@localhost:5432/rch_test",
     )
     os.environ["DATABASE_URL"] = url
+    os.environ["RCH_ENV"] = "test"
+    os.environ["RCH_SYNC_INLINE_IN_TESTS"] = "true"
     os.environ["RCH_ALLOW_LOOPBACK_TEST_PROVIDER"] = "true"
     os.environ["RCH_ALLOWED_TEST_HOSTS"] = "127.0.0.1,localhost,test-provider"
     get_settings.cache_clear()
@@ -155,3 +157,83 @@ def auth_headers(token: str, org_id: str | None = None) -> dict[str, str]:
     if org_id:
         headers["X-Organization-ID"] = org_id
     return headers
+
+
+def ensure_test_field_mapping(
+    db: Any,
+    *,
+    organization_id: Any,
+    connection_id: Any,
+    external_resource: str,
+    canonical_entity_type: str,
+    rules: list[dict[str, Any]] | None = None,
+) -> Any:
+    """Create or return an active FieldMapping for sync tests (no raw fallback)."""
+    import uuid as _uuid
+    from sqlalchemy import select as _select
+    from app.modules.mapping_engine.canonical_schemas import CANONICAL_ENTITY_SCHEMAS
+    from app.modules.mapping_engine.models import FieldMapping
+
+    org_uuid = _uuid.UUID(str(organization_id))
+    conn_uuid = _uuid.UUID(str(connection_id))
+    existing = db.execute(
+        _select(FieldMapping).where(
+            FieldMapping.organization_id == org_uuid,
+            FieldMapping.connection_id == conn_uuid,
+            FieldMapping.external_resource == external_resource,
+            FieldMapping.canonical_entity_type == canonical_entity_type,
+            FieldMapping.status == "active",
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        return existing
+
+    if rules is None:
+        schema = CANONICAL_ENTITY_SCHEMAS[canonical_entity_type]
+        rules = []
+        for fname, meta in schema["fields"].items():
+            ftype = meta.get("type", "string")
+            if ftype == "number":
+                tr = "to_number"
+            elif ftype == "integer":
+                tr = "to_int"
+            elif ftype == "email":
+                tr = "trim"
+            else:
+                tr = "none"
+            rules.append(
+                {
+                    "source_field": fname,
+                    "target_field": fname,
+                    "transform": tr,
+                    "transform_args": {},
+                }
+            )
+        for ext_name in ("email_verified", "tax_id", "template_id", "tax_id_verified"):
+            rules.append(
+                {
+                    "source_field": f"extensions.{ext_name}",
+                    "target_field": f"extensions.{ext_name}",
+                    "transform": "none",
+                    "transform_args": {},
+                }
+            )
+
+    schema_meta = CANONICAL_ENTITY_SCHEMAS.get(canonical_entity_type, {})
+    m = FieldMapping(
+        organization_id=org_uuid,
+        connection_id=conn_uuid,
+        external_resource=external_resource,
+        canonical_entity_type=canonical_entity_type,
+        version=1,
+        status="active",
+        origin="manual",
+        is_high_impact=bool(schema_meta.get("high_impact", False)),
+        requires_review=False,
+        rules=rules,
+        validation_errors=[],
+        is_valid=True,
+    )
+    db.add(m)
+    db.flush()
+    return m

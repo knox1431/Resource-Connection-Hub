@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_DEFAULT_DEV_JWT_SECRET = "dev-only-jwt-secret-change-in-production-minimum-32-bytes"
+_NON_PROD_ENVS = frozenset({"development", "test", "local"})
 
 
 class Settings(BaseSettings):
@@ -41,13 +44,48 @@ class Settings(BaseSettings):
     )
 
     rch_jwt_secret: str = Field(
-        default="dev-only-jwt-secret-change-in-production-minimum-32-bytes",
+        default=_DEFAULT_DEV_JWT_SECRET,
         alias="RCH_JWT_SECRET",
     )
     rch_access_token_expire_minutes: int = Field(
-        default=480,
+        default=15,
         alias="RCH_ACCESS_TOKEN_EXPIRE_MINUTES",
     )
+    rch_refresh_token_expire_days: int = Field(
+        default=7,
+        alias="RCH_REFRESH_TOKEN_EXPIRE_DAYS",
+    )
+    rch_refresh_rate_limit_rpm: int = Field(
+        default=30,
+        alias="RCH_REFRESH_RATE_LIMIT_RPM",
+    )
+    rch_jwt_issuer: str = Field(
+        default="rch-api",
+        alias="RCH_JWT_ISSUER",
+    )
+    rch_jwt_audience: str = Field(
+        default="rch-clients",
+        alias="RCH_JWT_AUDIENCE",
+    )
+
+    db_pool_size: int = Field(default=5, alias="DB_POOL_SIZE")
+    db_max_overflow: int = Field(default=5, alias="DB_MAX_OVERFLOW")
+    db_pool_recycle: int = Field(default=300, alias="DB_POOL_RECYCLE")
+    db_pool_timeout: int = Field(default=30, alias="DB_POOL_TIMEOUT")
+
+    @model_validator(mode="after")
+    def validate_jwt_configuration(self) -> "Settings":
+        env_norm = (self.rch_env or "").strip().lower()
+        if env_norm not in _NON_PROD_ENVS:
+            if self.rch_jwt_secret == _DEFAULT_DEV_JWT_SECRET:
+                raise ValueError(
+                    "RCH_JWT_SECRET must not use the default development secret outside development/test/local environments."
+                )
+            if len((self.rch_jwt_secret or "").encode("utf-8")) < 32:
+                raise ValueError(
+                    "RCH_JWT_SECRET must be at least 32 bytes in non-development environments."
+                )
+        return self
 
     # SSRF safety: private/loopback hosts are ALWAYS blocked unless explicitly
     # allowlisted in non-production dev/test mode for the Generic Local Test Provider.
@@ -58,6 +96,46 @@ class Settings(BaseSettings):
     rch_allowed_test_hosts: str = Field(
         default="",
         alias="RCH_ALLOWED_TEST_HOSTS",
+    )
+    rch_sync_inline_in_tests: bool = Field(
+        default=False,
+        alias="RCH_SYNC_INLINE_IN_TESTS",
+    )
+    rch_scheduler_lock_ttl_seconds: int = Field(
+        default=30,
+        alias="RCH_SCHEDULER_LOCK_TTL_SECONDS",
+    )
+    rch_scheduler_interval_seconds: float = Field(
+        default=5.0,
+        alias="RCH_SCHEDULER_INTERVAL_SECONDS",
+    )
+    rch_stale_event_timeout_seconds: int = Field(
+        default=300,
+        alias="RCH_STALE_EVENT_TIMEOUT_SECONDS",
+    )
+    rch_stale_run_timeout_seconds: int = Field(
+        default=600,
+        alias="RCH_STALE_RUN_TIMEOUT_SECONDS",
+    )
+    rch_webhook_max_bytes: int = Field(
+        default=1_048_576,
+        alias="RCH_WEBHOOK_MAX_BYTES",
+    )
+    rch_webhook_rate_limit_rpm: int = Field(
+        default=120,
+        alias="RCH_WEBHOOK_RATE_LIMIT_RPM",
+    )
+    rch_webhook_hubspot_max_age_seconds: int = Field(
+        default=300,
+        alias="RCH_WEBHOOK_HUBSPOT_MAX_AGE_SECONDS",
+    )
+    rch_webhook_test_max_age_seconds: int = Field(
+        default=300,
+        alias="RCH_WEBHOOK_TEST_MAX_AGE_SECONDS",
+    )
+    rch_trusted_proxies: str = Field(
+        default="",
+        alias="RCH_TRUSTED_PROXIES",
     )
 
     otel_service_name: str = Field(default="rch-backend", alias="OTEL_SERVICE_NAME")

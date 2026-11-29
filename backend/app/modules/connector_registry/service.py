@@ -7,7 +7,8 @@ import uuid
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.errors import ConflictError, NotFoundError
+from app.core.config import get_settings
+from app.core.errors import ConflictError, NotFoundError, RCHError
 from app.core.security import TenantContext
 from app.modules.audit.service import record_audit_event
 from app.modules.connector_registry.models import ConnectorManifest
@@ -50,6 +51,19 @@ def register_manifest(
     ctx: TenantContext,
     payload: RegisterConnectorManifestRequest,
 ) -> ConnectorManifestResponse:
+    env_norm = (get_settings().rch_env or "").strip().lower()
+    if payload.is_test_provider:
+        if payload.connector_key != "generic-local-test-provider" and not (
+            env_norm in ("development", "test", "local")
+            and payload.connector_key == "odoo-ims"
+        ):
+            raise RCHError(
+                status_code=400,
+                error_category="validation_error",
+                code="invalid_test_provider_manifest",
+                message=f"Connector '{payload.connector_key}' cannot be registered with is_test_provider=true.",
+            )
+
     existing = db.execute(
         select(ConnectorManifest).where(
             ConnectorManifest.organization_id == ctx.organization_id,

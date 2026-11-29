@@ -1,15 +1,20 @@
 from __future__ import annotations
 
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
+import re
 import uuid
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import Boolean, DateTime, Integer, Numeric, String, Text, select
 from sqlalchemy.orm import Session
 
 from app.core.database import utcnow
 from app.core.errors import NotFoundError, RCHError
 from app.core.security import TenantContext
 from app.modules.audit.service import record_audit_event
+from app.modules.canonical_model.service import ENTITY_MODEL_MAP
+from app.modules.integration_engine.models import IntegrationConnection
 from app.modules.ownership.models import OwnershipConflict, OwnershipPolicy
 from app.modules.ownership.schemas import (
     EvaluateUpdateRequest,
@@ -75,9 +80,39 @@ def _conflict_to_resp(c: OwnershipConflict) -> OwnershipConflictResponse:
     )
 
 
+def _validate_tenant_connections(
+    db: Session,
+    organization_id: uuid.UUID,
+    connection_ids: list[uuid.UUID],
+) -> None:
+    """Verify all referenced connection IDs belong to the caller's organization."""
+    unique_ids = list(dict.fromkeys(connection_ids))
+    if not unique_ids:
+        return
+    found = set(
+        db.execute(
+            select(IntegrationConnection.id).where(
+                IntegrationConnection.organization_id == organization_id,
+                IntegrationConnection.id.in_(unique_ids),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for cid in unique_ids:
+        if cid not in found:
+            raise NotFoundError("IntegrationConnection", cid)
+
+
 def upsert_policy(
     db: Session, ctx: TenantContext, payload: UpsertOwnershipPolicyRequest
 ) -> OwnershipPolicyResponse:
+    conn_refs: list[uuid.UUID] = []
+    if payload.authoritative_connection_id is not None:
+        conn_refs.append(payload.authoritative_connection_id)
+    conn_refs.extend(payload.priority_connection_ids or [])
+    _validate_tenant_connections(db, ctx.organization_id, conn_refs)
+
     existing = db.execute(
         select(OwnershipPolicy).where(
             OwnershipPolicy.organization_id == ctx.organization_id,
@@ -449,6 +484,157 @@ def list_conflicts(
     return [_conflict_to_resp(r) for r in rows]
 
 
+_ENTITY_TYPE_TO_MODEL: dict[str, type[Any]] = {
+    etype: model_cls for _slug, (model_cls, etype) in ENTITY_MODEL_MAP.items()
+}
+
+_IMMUTABLE_CANONICAL_FIELDS: frozenset[str] = frozenset(
+    {
+        "id",
+        "organization_id",
+        "created_at",
+        "updated_at",
+        "schema_version",
+        "provenance",
+        "extensions",
+        "unknown_fields",
+    }
+)
+
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _values_equivalent(a: Any, b: Any) -> bool:
+    if a == b:
+        return True
+    try:
+        if a is not None and b is not None and not isinstance(a, bool) and not isinstance(b, bool):
+            return Decimal(str(a)) == Decimal(str(b))
+    except (InvalidOperation, ValueError):
+        pass
+    return False
+
+
+def _validate_and_coerce_field_value(
+    model_cls: type[Any],
+    field_name: str,
+    raw_value: Any,
+) -> Any:
+    """Validate resolved_value strictly against the target SQLAlchemy column type and constraints."""
+    col = model_cls.__table__.columns.get(field_name)
+    if col is None or field_name in _IMMUTABLE_CANONICAL_FIELDS or col.foreign_keys:
+        raise RCHError(
+            status_code=422,
+            error_category="validation_error",
+            code="unsupported_conflict_field",
+            message=f"Field '{field_name}' on '{model_cls.__name__}' cannot be mutated via conflict resolution.",
+        )
+
+    if raw_value is None:
+        if not col.nullable:
+            raise RCHError(
+                status_code=422,
+                error_category="validation_error",
+                code="invalid_resolved_value",
+                message=f"Field '{field_name}' on '{model_cls.__name__}' is non-nullable.",
+            )
+        return None
+
+    col_type = col.type
+    if isinstance(col_type, Numeric):
+        if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float, Decimal, str)):
+            raise RCHError(
+                status_code=422,
+                error_category="validation_error",
+                code="invalid_resolved_value",
+                message=f"Field '{field_name}' requires a valid numeric value.",
+            )
+        try:
+            val = Decimal(str(raw_value).strip()) if isinstance(raw_value, str) else Decimal(str(raw_value))
+            if not val.is_finite():
+                raise InvalidOperation("non-finite")
+            return val
+        except (InvalidOperation, ValueError) as exc:
+            raise RCHError(
+                status_code=422,
+                error_category="validation_error",
+                code="invalid_resolved_value",
+                message=f"Field '{field_name}' requires a valid decimal number.",
+            ) from exc
+
+    if isinstance(col_type, Integer):
+        if isinstance(raw_value, bool) or not isinstance(raw_value, int):
+            raise RCHError(
+                status_code=422,
+                error_category="validation_error",
+                code="invalid_resolved_value",
+                message=f"Field '{field_name}' requires an integer value.",
+            )
+        return raw_value
+
+    if isinstance(col_type, Boolean):
+        if not isinstance(raw_value, bool):
+            raise RCHError(
+                status_code=422,
+                error_category="validation_error",
+                code="invalid_resolved_value",
+                message=f"Field '{field_name}' requires a boolean value.",
+            )
+        return raw_value
+
+    if isinstance(col_type, DateTime):
+        if isinstance(raw_value, datetime):
+            return raw_value
+        if isinstance(raw_value, str):
+            try:
+                return datetime.fromisoformat(raw_value.replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise RCHError(
+                    status_code=422,
+                    error_category="validation_error",
+                    code="invalid_resolved_value",
+                    message=f"Field '{field_name}' requires a valid ISO-8601 datetime.",
+                ) from exc
+        raise RCHError(
+            status_code=422,
+            error_category="validation_error",
+            code="invalid_resolved_value",
+            message=f"Field '{field_name}' requires a valid ISO-8601 datetime.",
+        )
+
+    if isinstance(col_type, (String, Text)):
+        if not isinstance(raw_value, str):
+            raise RCHError(
+                status_code=422,
+                error_category="validation_error",
+                code="invalid_resolved_value",
+                message=f"Field '{field_name}' requires a string value.",
+            )
+        max_len = getattr(col_type, "length", None)
+        if max_len is not None and len(raw_value) > max_len:
+            raise RCHError(
+                status_code=422,
+                error_category="validation_error",
+                code="invalid_resolved_value",
+                message=f"Field '{field_name}' exceeds maximum length of {max_len}.",
+            )
+        if field_name in ("email", "contact_email") and raw_value and not _EMAIL_RE.match(raw_value):
+            raise RCHError(
+                status_code=422,
+                error_category="validation_error",
+                code="invalid_resolved_value",
+                message=f"Field '{field_name}' must be a valid email address.",
+            )
+        return raw_value
+
+    raise RCHError(
+        status_code=422,
+        error_category="validation_error",
+        code="unsupported_conflict_field",
+        message=f"Field '{field_name}' type is not supported for conflict resolution.",
+    )
+
+
 def resolve_conflict(
     db: Session,
     ctx: TenantContext,
@@ -456,46 +642,128 @@ def resolve_conflict(
     payload: ResolveConflictRequest,
 ) -> OwnershipConflictResponse:
     c = db.execute(
-        select(OwnershipConflict).where(
+        select(OwnershipConflict)
+        .where(
             OwnershipConflict.id == conflict_id,
             OwnershipConflict.organization_id == ctx.organization_id,
         )
+        .with_for_update()
     ).scalar_one_or_none()
     if c is None:
         raise NotFoundError("OwnershipConflict", conflict_id)
+
+    if payload.resolution_action == "keep_existing":
+        candidate_val = c.existing_value
+    elif payload.resolution_action == "accept_incoming":
+        candidate_val = c.incoming_value
+    else:
+        if payload.custom_value is None:
+            raise RCHError(
+                status_code=422,
+                error_category="validation_error",
+                code="custom_value_required",
+                message="A non-null 'custom_value' is required when resolution_action is 'custom_value'.",
+            )
+        candidate_val = payload.custom_value
+
     if c.status == "resolved":
+        if c.resolution_action == payload.resolution_action and _values_equivalent(
+            c.resolved_value, candidate_val
+        ):
+            return _conflict_to_resp(c)
         raise RCHError(
             status_code=409,
             error_category="conflict_error",
             code="conflict_already_resolved",
-            message="This ownership conflict has already been resolved.",
+            message="This ownership conflict has already been resolved with a different action or value.",
         )
 
-    if payload.resolution_action == "keep_existing":
-        resolved_val = c.existing_value
-    elif payload.resolution_action == "accept_incoming":
-        resolved_val = c.incoming_value
-    else:
-        resolved_val = payload.custom_value
+    now = utcnow()
+    canonical_updated = False
+
+    if payload.resolution_action in ("accept_incoming", "custom_value"):
+        model_cls = _ENTITY_TYPE_TO_MODEL.get(c.entity_type)
+        if model_cls is None:
+            raise RCHError(
+                status_code=422,
+                error_category="validation_error",
+                code="unsupported_conflict_entity_type",
+                message=f"Entity type '{c.entity_type}' does not support canonical conflict resolution.",
+            )
+        try:
+            target_uuid = uuid.UUID(str(c.entity_id))
+        except ValueError as exc:
+            raise RCHError(
+                status_code=422,
+                error_category="validation_error",
+                code="invalid_conflict_entity_id",
+                message=f"Conflict entity_id '{c.entity_id}' is not a valid canonical UUID.",
+            ) from exc
+
+        target_obj = db.execute(
+            select(model_cls)
+            .where(
+                model_cls.id == target_uuid,
+                model_cls.organization_id == ctx.organization_id,
+            )
+            .with_for_update()
+        ).scalar_one_or_none()
+        if target_obj is None:
+            raise NotFoundError(c.entity_type, c.entity_id)
+
+        typed_val = _validate_and_coerce_field_value(model_cls, c.field_name, candidate_val)
+        setattr(target_obj, c.field_name, typed_val)
+
+        if hasattr(target_obj, "provenance"):
+            prov = dict(getattr(target_obj, "provenance") or {})
+            prov.update(
+                {
+                    "last_conflict_id": str(c.id),
+                    "resolution_action": payload.resolution_action,
+                    "resolved_by_user_id": str(ctx.user_id) if ctx.user_id else None,
+                    "resolved_at": now.isoformat(),
+                }
+            )
+            if payload.resolution_action == "accept_incoming" and c.incoming_source_connection_id:
+                prov["source_connection_id"] = str(c.incoming_source_connection_id)
+                prov["source_mode"] = "conflict_accept_incoming"
+            elif payload.resolution_action == "custom_value":
+                prov["source_mode"] = "manual_conflict_resolution"
+            target_obj.provenance = prov
+
+        if hasattr(target_obj, "as_of_timestamp"):
+            target_obj.as_of_timestamp = now
+
+        canonical_updated = True
 
     c.status = "resolved"
     c.resolution_action = payload.resolution_action
-    c.resolved_value = resolved_val
+    c.resolved_value = candidate_val
     c.resolved_by_user_id = ctx.user_id
-    c.resolved_at = utcnow()
+    c.resolved_at = now
 
-    record_audit_event(
-        db,
-        organization_id=ctx.organization_id,
-        actor_user_id=ctx.user_id,
-        operation="ownership.conflict.resolved",
-        result="success",
-        message=f"Resolved conflict on {c.entity_type}.{c.field_name} via '{payload.resolution_action}'.",
-        details={
-            "conflict_id": str(c.id),
-            "resolution_action": payload.resolution_action,
-        },
-    )
-    db.commit()
+    try:
+        record_audit_event(
+            db,
+            organization_id=ctx.organization_id,
+            actor_user_id=ctx.user_id,
+            operation="ownership.conflict.resolved",
+            result="success",
+            message=f"Resolved conflict on {c.entity_type}.{c.field_name} via '{payload.resolution_action}'.",
+            details={
+                "conflict_id": str(c.id),
+                "entity_type": c.entity_type,
+                "entity_id": c.entity_id,
+                "field_name": c.field_name,
+                "resolution_action": payload.resolution_action,
+                "canonical_updated": canonical_updated,
+            },
+        )
+        db.flush()
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
     db.refresh(c)
     return _conflict_to_resp(c)

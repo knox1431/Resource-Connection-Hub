@@ -44,7 +44,7 @@ APPROVER_ROLES: tuple[MemberRole, ...] = (MemberRole.OWNER, MemberRole.ADMIN, Me
 
 @dataclass(frozen=True)
 class TenantContext:
-    user_id: uuid.UUID
+    user_id: uuid.UUID | None
     email: str
     organization_id: uuid.UUID
     role: MemberRole
@@ -89,20 +89,105 @@ def create_access_token(
         "sub": str(user_id),
         "email": email,
         "org_id": str(default_organization_id),
+        "iss": settings.rch_jwt_issuer,
+        "aud": settings.rch_jwt_audience,
+        "jti": str(uuid.uuid4()),
+        "token_type": "access",
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(minutes=settings.rch_access_token_expire_minutes)).timestamp()),
     }
     return jwt.encode(payload, settings.rch_jwt_secret, algorithm="HS256")
 
 
+def hash_refresh_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def verify_refresh_token_hash(token: str, stored_hash: str) -> bool:
+    return hmac.compare_digest(hash_refresh_token(token), stored_hash)
+
+
+def create_refresh_token(
+    *,
+    user_id: uuid.UUID,
+    email: str,
+    default_organization_id: uuid.UUID,
+    family_id: uuid.UUID,
+    jti: str | None = None,
+) -> tuple[str, str, datetime]:
+    settings = get_settings()
+    now = datetime.now(timezone.utc)
+    token_jti = jti or str(uuid.uuid4())
+    expires_at = now + timedelta(days=settings.rch_refresh_token_expire_days)
+    payload = {
+        "sub": str(user_id),
+        "email": email,
+        "org_id": str(default_organization_id),
+        "family_id": str(family_id),
+        "iss": settings.rch_jwt_issuer,
+        "aud": settings.rch_jwt_audience,
+        "jti": token_jti,
+        "token_type": "refresh",
+        "iat": int(now.timestamp()),
+        "exp": int(expires_at.timestamp()),
+    }
+    encoded = jwt.encode(payload, settings.rch_jwt_secret, algorithm="HS256")
+    return encoded, token_jti, expires_at
+
+
+def decode_refresh_token(token: str) -> dict:
+    settings = get_settings()
+    try:
+        claims = jwt.decode(
+            token,
+            settings.rch_jwt_secret,
+            algorithms=["HS256"],
+            issuer=settings.rch_jwt_issuer,
+            audience=settings.rch_jwt_audience,
+            options={
+                "require": [
+                    "sub",
+                    "exp",
+                    "iat",
+                    "iss",
+                    "aud",
+                    "jti",
+                    "token_type",
+                    "family_id",
+                ],
+            },
+        )
+    except jwt.ExpiredSignatureError as exc:
+        raise UnauthorizedError("Refresh token has expired.") from exc
+    except jwt.InvalidTokenError as exc:
+        raise UnauthorizedError("Invalid refresh token.") from exc
+
+    if claims.get("token_type") != "refresh":
+        raise UnauthorizedError("Invalid refresh token type.")
+    return claims
+
+
 def decode_access_token(token: str) -> dict:
     settings = get_settings()
     try:
-        return jwt.decode(token, settings.rch_jwt_secret, algorithms=["HS256"])
+        claims = jwt.decode(
+            token,
+            settings.rch_jwt_secret,
+            algorithms=["HS256"],
+            issuer=settings.rch_jwt_issuer,
+            audience=settings.rch_jwt_audience,
+            options={
+                "require": ["sub", "exp", "iat", "iss", "aud", "jti", "token_type"],
+            },
+        )
     except jwt.ExpiredSignatureError as exc:
         raise UnauthorizedError("Access token has expired.") from exc
     except jwt.InvalidTokenError as exc:
         raise UnauthorizedError("Invalid access token.") from exc
+
+    if claims.get("token_type") != "access":
+        raise UnauthorizedError("Invalid access token type.")
+    return claims
 
 
 bearer_scheme = HTTPBearer(auto_error=False)

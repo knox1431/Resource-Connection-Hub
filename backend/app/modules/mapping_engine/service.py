@@ -57,6 +57,9 @@ def _apply_transform(value: Any, transform: str, args: dict[str, Any]) -> Any:
         return None
     if transform == "none":
         return value
+    if transform in ("trim", "lower", "upper", "to_string"):
+        if isinstance(value, (dict, list)):
+            raise ValueError(f"Cannot coerce {type(value).__name__} to string")
     if transform == "trim":
         return str(value).strip()
     if transform == "lower":
@@ -66,9 +69,16 @@ def _apply_transform(value: Any, transform: str, args: dict[str, Any]) -> Any:
     if transform == "to_string":
         return str(value)
     if transform == "to_int":
+        if isinstance(value, bool):
+            raise ValueError("Cannot coerce boolean to integer")
         return int(float(value))
     if transform == "to_number":
-        return float(value)
+        if isinstance(value, bool):
+            raise ValueError("Cannot coerce boolean to number")
+        num = float(value)
+        if num != num or num in (float("inf"), float("-inf")):
+            raise ValueError(f"Non-finite number '{value}' is not allowed")
+        return num
     if transform == "to_bool":
         if isinstance(value, bool):
             return value
@@ -271,8 +281,12 @@ def execute_mapping_rules(
             continue
 
         if field_meta.get("required") and (transformed is None or transformed == ""):
-            errors.append(f"Required canonical field '{target_field}' evaluated to empty/null.")
-            continue
+            # Product SKU and Vendor code are still required in mapping definitions,
+            # but runtime null/empty values are routed to identity resolution
+            # (e.g., tax_id match or IdentityAmbiguity awaiting_review).
+            if not (canonical_entity_type in ("product", "vendor") and target_field in ("sku", "vendor_code")):
+                errors.append(f"Required canonical field '{target_field}' evaluated to empty/null.")
+                continue
 
         expected_type = rule.get("target_type") or field_meta["type"]
         if not _check_type(transformed, expected_type):

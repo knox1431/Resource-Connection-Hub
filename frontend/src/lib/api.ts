@@ -58,6 +58,7 @@ export interface AuthSession {
 }
 
 const STORAGE_KEY = "rch_auth_session_v1";
+export const SESSION_EXPIRED_EVENT = "rch:session-expired";
 
 export function loadSession(): AuthSession | null {
   if (typeof window === "undefined") return null;
@@ -79,6 +80,111 @@ export function saveSession(session: AuthSession | null): void {
   window.localStorage.setItem(STORAGE_KEY, JSON.stringify(session));
 }
 
+let inFlightRefresh: Promise<AuthSession | null> | null = null;
+
+function notifySessionExpired(): void {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(SESSION_EXPIRED_EVENT));
+  }
+}
+
+async function performRefreshRequest(
+  failedToken: string | undefined
+): Promise<AuthSession | null> {
+  const current = loadSession();
+  // Another tab may have already rotated & saved a newer access token
+  if (
+    current?.accessToken &&
+    failedToken &&
+    current.accessToken !== failedToken
+  ) {
+    return current;
+  }
+
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    "Content-Type": "application/json",
+  };
+  if (current?.activeOrganizationId) {
+    headers["X-Organization-ID"] = current.activeOrganizationId;
+  }
+
+  try {
+    const res = await fetch(`${API_BASE_URL}/api/v1/auth/refresh`, {
+      method: "POST",
+      headers,
+      credentials: "include",
+      body: JSON.stringify({}),
+      cache: "no-store",
+    });
+
+    if (!res.ok) {
+      saveSession(null);
+      notifySessionExpired();
+      return null;
+    }
+
+    const data = (await res.json()) as {
+      access_token: string;
+      user: UserSummary;
+      active_organization: OrganizationSummary;
+      organizations: OrganizationSummary[];
+    };
+
+    const nextSession: AuthSession = {
+      accessToken: data.access_token,
+      activeOrganizationId:
+        current?.activeOrganizationId || data.active_organization.id,
+      user: data.user,
+      organizations: data.organizations,
+    };
+    saveSession(nextSession);
+    return nextSession;
+  } catch {
+    return null;
+  }
+}
+
+export async function refreshSession(
+  failedToken?: string
+): Promise<AuthSession | null> {
+  if (inFlightRefresh) {
+    return inFlightRefresh;
+  }
+  const run = async (): Promise<AuthSession | null> => {
+    if (typeof navigator !== "undefined" && navigator.locks?.request) {
+      return navigator.locks.request("rch_auth_refresh_lock", () =>
+        performRefreshRequest(failedToken)
+      );
+    }
+    return performRefreshRequest(failedToken);
+  };
+
+  inFlightRefresh = run().finally(() => {
+    inFlightRefresh = null;
+  });
+  return inFlightRefresh;
+}
+
+export async function logoutSession(): Promise<void> {
+  try {
+    await fetch(`${API_BASE_URL}/api/v1/auth/logout`, {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+      },
+      credentials: "include",
+      body: JSON.stringify({}),
+      cache: "no-store",
+    });
+  } catch {
+    // Best-effort server revocation
+  } finally {
+    saveSession(null);
+  }
+}
+
 export async function apiRequest<T>(
   path: string,
   options: {
@@ -86,6 +192,7 @@ export async function apiRequest<T>(
     body?: unknown;
     token?: string | null;
     organizationId?: string | null;
+    _retried?: boolean;
   } = {}
 ): Promise<T> {
   const session = loadSession();
@@ -111,9 +218,31 @@ export async function apiRequest<T>(
   const response = await fetch(`${API_BASE_URL}${path}`, {
     method: options.method || "GET",
     headers,
+    credentials: "include",
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
     cache: "no-store",
   });
+
+  const isAuthBypassPath =
+    path.startsWith("/api/v1/auth/login") ||
+    path.startsWith("/api/v1/auth/register") ||
+    path.startsWith("/api/v1/auth/refresh") ||
+    path.startsWith("/api/v1/auth/logout");
+
+  if (
+    response.status === 401 &&
+    !options._retried &&
+    options.token === undefined &&
+    !isAuthBypassPath
+  ) {
+    const refreshed = await refreshSession(token || undefined);
+    if (refreshed?.accessToken) {
+      return apiRequest<T>(path, {
+        ...options,
+        _retried: true,
+      });
+    }
+  }
 
   const text = await response.text();
   let parsed: unknown = {};
@@ -458,4 +587,51 @@ export interface WorkflowExecutionItem {
   completed_at: string | null;
   error_message: string | null;
   steps: WorkflowStepItem[];
+}
+
+export interface IdentityAmbiguityItem {
+  id: string;
+  organization_id: string;
+  connection_id: string;
+  canonical_entity_type: string;
+  external_resource: string;
+  external_record_id: string;
+  candidate_entity_ids: string[];
+  incoming_payload_summary: Record<string, unknown>;
+  match_reason: string;
+  status: string;
+  resolved_canonical_entity_id: string | null;
+  resolved_by_user_id: string | null;
+  resolved_at: string | null;
+  resolution_reason: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface IdentityAmbiguityListResponse {
+  items: IdentityAmbiguityItem[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface ResolveAmbiguityResponse {
+  ambiguity: IdentityAmbiguityItem;
+  external_link_id: string | null;
+  canonical_entity_id: string | null;
+  replayed_event_ids: string[];
+  replay_statuses: Record<string, string>;
+}
+
+export interface ExternalRecordLinkItem {
+  id: string;
+  organization_id: string;
+  connection_id: string;
+  canonical_entity_type: string;
+  canonical_entity_id: string;
+  external_resource: string;
+  external_record_id: string;
+  provider_reference: string | null;
+  last_synced_hash: string | null;
+  last_synced_at: string;
 }

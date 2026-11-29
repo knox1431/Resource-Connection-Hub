@@ -10,7 +10,9 @@ import {
 import {
   AlertBanner,
   Button,
+  CollapsiblePanel,
   EmptyState,
+  FormField,
   LoadingState,
   PageHeader,
   SectionCard,
@@ -18,6 +20,12 @@ import {
   TableWrap,
   statusTone,
 } from "@/components/ui";
+import {
+  getActiveRole,
+  isAdminRole,
+  isApproverRole,
+  isOperatorRole,
+} from "@/lib/rbac";
 
 interface DryRunResult {
   valid?: boolean;
@@ -249,11 +257,17 @@ export default function FieldMappingPage() {
     }
   }
 
+  const role = getActiveRole();
+  const canOperate = isOperatorRole(role);
+  const canApprove = isApproverRole(role);
+  const canAdmin = isAdminRole(role);
+
   return (
     <div>
       <PageHeader
-        title="Field mapping"
-        subtitle="Manage versioned source-to-canonical mappings with type validation, explicit transforms, dry-run testing, and mandatory review for high-impact entities."
+        eyebrow="Operations"
+        title="Field Mapping"
+        subtitle="Match fields from your connected systems to your RCH business records."
         actions={
           <Button variant="secondary" loading={loading} onClick={loadAll}>
             Refresh
@@ -356,15 +370,18 @@ export default function FieldMappingPage() {
                     </td>
                     <td>
                       <div className="row" style={{ gap: 6 }}>
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          loading={busyAction === `${m.id}:test`}
-                          onClick={() => handleDryRun(m)}
-                        >
-                          Test Dry-Run
-                        </Button>
-                        {m.requires_review &&
+                        {canOperate && (
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            loading={busyAction === `${m.id}:test`}
+                            onClick={() => handleDryRun(m)}
+                          >
+                            Test Dry-Run
+                          </Button>
+                        )}
+                        {canApprove &&
+                          m.requires_review &&
                           !m.reviewed_by_user_id &&
                           m.is_valid && (
                             <Button
@@ -376,7 +393,7 @@ export default function FieldMappingPage() {
                               Approve Review
                             </Button>
                           )}
-                        {m.status !== "active" && m.is_valid && (
+                        {canAdmin && m.status !== "active" && m.is_valid && (
                           <Button
                             size="sm"
                             loading={busyAction === `${m.id}:activate`}
@@ -385,7 +402,7 @@ export default function FieldMappingPage() {
                             Activate
                           </Button>
                         )}
-                        {m.status === "active" && (
+                        {canAdmin && m.status === "active" && (
                           <Button
                             variant="secondary"
                             size="sm"
@@ -506,30 +523,40 @@ export default function FieldMappingPage() {
               </Button>
             </div>
 
-            <div className="field">
-              <label className="label" htmlFor="map-rules">
-                Transformation Rules JSON
-              </label>
-              <textarea
-                id="map-rules"
-                className="textarea mono"
-                rows={10}
-                value={rulesJson}
-                onChange={(e) => {
-                  setRulesJson(e.target.value);
-                  setOrigin("manual");
-                }}
-              />
-            </div>
+            <CollapsiblePanel
+              title="Transformation Rules JSON"
+              subtitle="Edit raw source-to-target field rules and transform functions."
+              badge={<StatusBadge tone="neutral">Advanced JSON</StatusBadge>}
+              defaultOpen={true}
+            >
+              <FormField id="map-rules" label="Rules Array" required>
+                <textarea
+                  id="map-rules"
+                  className="textarea mono"
+                  rows={10}
+                  value={rulesJson}
+                  onChange={(e) => {
+                    setRulesJson(e.target.value);
+                    setOrigin("manual");
+                  }}
+                />
+              </FormField>
+            </CollapsiblePanel>
 
             <div className="form-footer">
-              <Button
-                type="submit"
-                loading={creating}
-                disabled={!connectionId}
-              >
-                Save &amp; Validate Mapping Version
-              </Button>
+              {canOperate ? (
+                <Button
+                  type="submit"
+                  loading={creating}
+                  disabled={!connectionId}
+                >
+                  Save &amp; Validate Mapping Version
+                </Button>
+              ) : (
+                <span className="cell-muted">
+                  Operator role or higher required to create mapping versions.
+                </span>
+              )}
             </div>
           </form>
         </section>

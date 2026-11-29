@@ -49,11 +49,20 @@ def get_engine():
     global _engine
     if _engine is None:
         settings = get_settings()
-        _engine = create_engine(
-            settings.database_url,
-            pool_pre_ping=True,
-            future=True,
-        )
+        engine_kwargs: dict = {
+            "pool_pre_ping": True,
+            "future": True,
+        }
+        if not settings.database_url.startswith("sqlite"):
+            engine_kwargs.update(
+                {
+                    "pool_size": settings.db_pool_size,
+                    "max_overflow": settings.db_max_overflow,
+                    "pool_recycle": settings.db_pool_recycle,
+                    "pool_timeout": settings.db_pool_timeout,
+                }
+            )
+        _engine = create_engine(settings.database_url, **engine_kwargs)
     return _engine
 
 

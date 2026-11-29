@@ -19,6 +19,7 @@ import {
   TableWrap,
   statusTone,
 } from "@/components/ui";
+import { getActiveRole, isAdminRole } from "@/lib/rbac";
 
 interface GovernancePolicy {
   id: string;
@@ -172,11 +173,14 @@ export default function AuditAndSettingsPage() {
     }
   }
 
+  const canAdmin = isAdminRole(getActiveRole());
+
   return (
     <div>
       <PageHeader
-        title="Audit and settings"
-        subtitle="Manage organization role-based access, data minimization policies, governed exports, and the redacted operational audit trail."
+        eyebrow="Administration"
+        title="Team & Permissions"
+        subtitle="Manage team access, privacy settings, and your workspace activity log."
         actions={
           <Button variant="secondary" loading={loading} onClick={loadAll}>
             Refresh
@@ -323,9 +327,15 @@ export default function AuditAndSettingsPage() {
             </div>
 
             <div className="form-footer">
-              <Button type="submit" loading={addingMember}>
-                Add Member
-              </Button>
+              {canAdmin ? (
+                <Button type="submit" loading={addingMember}>
+                  Add Member
+                </Button>
+              ) : (
+                <span className="cell-muted">
+                  Admin or Owner role required to add organization members.
+                </span>
+              )}
             </div>
           </form>
         </section>
@@ -392,9 +402,11 @@ export default function AuditAndSettingsPage() {
             </label>
 
             <div className="form-footer form-footer-start">
-              <Button type="submit" loading={savingGov}>
-                Save Governance Policy
-              </Button>
+              {canAdmin && (
+                <Button type="submit" loading={savingGov}>
+                  Save Governance Policy
+                </Button>
+              )}
               <Button
                 variant="secondary"
                 type="button"

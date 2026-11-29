@@ -5,7 +5,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Numeric, String, Text, UniqueConstraint, text
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, Numeric, String, Text, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -96,6 +96,9 @@ class InventoryBalance(UUIDPrimaryKeyMixin, TimestampMixin, CanonicalExtensibili
         UniqueConstraint(
             "organization_id", "product_id", "location_id", name="uq_inv_balance_org_prod_loc"
         ),
+        CheckConstraint("on_hand_qty >= 0", name="ck_inv_balance_on_hand_non_negative"),
+        CheckConstraint("reserved_qty >= 0", name="ck_inv_balance_reserved_non_negative"),
+        CheckConstraint("available_qty >= 0", name="ck_inv_balance_available_non_negative"),
     )
 
     organization_id: Mapped[uuid.UUID] = mapped_column(
@@ -116,6 +119,18 @@ class InventoryBalance(UUIDPrimaryKeyMixin, TimestampMixin, CanonicalExtensibili
 
 class StockMovement(UUIDPrimaryKeyMixin, TimestampMixin, CanonicalExtensibilityMixin, Base):
     __tablename__ = "stock_movements"
+    __table_args__ = (
+        Index(
+            "uq_stock_movement_release_reservation",
+            "organization_id",
+            "reference_type",
+            "reference_id",
+            unique=True,
+            postgresql_where=text(
+                "movement_type = 'release' AND reference_type = 'reservation' AND reference_id IS NOT NULL"
+            ),
+        ),
+    )
 
     organization_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True
@@ -154,6 +169,19 @@ class SalesOrder(UUIDPrimaryKeyMixin, TimestampMixin, CanonicalExtensibilityMixi
 
 class SalesOrderLine(UUIDPrimaryKeyMixin, TimestampMixin, CanonicalExtensibilityMixin, Base):
     __tablename__ = "sales_order_lines"
+    __table_args__ = (
+        CheckConstraint("quantity > 0", name="ck_so_line_qty_positive"),
+        CheckConstraint("unit_price >= 0", name="ck_so_line_unit_price_non_negative"),
+        CheckConstraint("line_number IS NULL OR line_number >= 1", name="ck_so_line_number_positive"),
+        Index(
+            "uq_so_line_org_order_line_num",
+            "organization_id",
+            "sales_order_id",
+            "line_number",
+            unique=True,
+            postgresql_where=text("line_number IS NOT NULL"),
+        ),
+    )
 
     organization_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True
@@ -161,10 +189,12 @@ class SalesOrderLine(UUIDPrimaryKeyMixin, TimestampMixin, CanonicalExtensibility
     sales_order_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("sales_orders.id", ondelete="CASCADE"), nullable=False, index=True
     )
+    line_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
     product_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("products.id", ondelete="SET NULL"), nullable=True, index=True
     )
     sku: Mapped[str] = mapped_column(String(120), nullable=False)
+    uom: Mapped[str | None] = mapped_column(String(64), nullable=True)
     quantity: Mapped[Decimal] = mapped_column(Numeric(14, 4), nullable=False)
     unit_price: Mapped[Decimal] = mapped_column(Numeric(14, 4), nullable=False, default=Decimal("0"))
 
@@ -177,6 +207,12 @@ class Reservation(UUIDPrimaryKeyMixin, TimestampMixin, CanonicalExtensibilityMix
     )
     sales_order_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("sales_orders.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    sales_order_line_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sales_order_lines.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    workflow_execution_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("workflow_executions.id", ondelete="SET NULL"), nullable=True, index=True
     )
     product_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("products.id", ondelete="CASCADE"), nullable=False, index=True

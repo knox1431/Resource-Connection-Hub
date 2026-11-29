@@ -205,9 +205,15 @@ def test_sync_engine_enforces_ownership_policies_and_protects_inventory_and_orde
         == 200
     )
 
+    from tests.conftest import ensure_test_field_mapping
+
     SessionLocal = get_session_factory()
     now = datetime.now(timezone.utc)
     with SessionLocal() as db:
+        for cid in (conn_ims, conn_erp):
+            ensure_test_field_mapping(db, organization_id=org_id, connection_id=cid, external_resource="inventory", canonical_entity_type="inventory_balance")
+            ensure_test_field_mapping(db, organization_id=org_id, connection_id=cid, external_resource="sales_orders", canonical_entity_type="sales_order")
+            ensure_test_field_mapping(db, organization_id=org_id, connection_id=cid, external_resource="customers", canonical_entity_type="customer")
         # 1. Initial IMS inventory balance creation (10 on hand, 2 reserved, 8 available)
         ev1, _ = enqueue_sync_event(
             db,
