@@ -29,6 +29,7 @@ from app.modules.ownership.schemas import (
 PROTECTED_DOMAIN_FIELDS: dict[str, frozenset[str]] = {
     "inventory_balance": frozenset({"on_hand_qty", "reserved_qty", "available_qty"}),
     "sales_order": frozenset({"total_amount", "currency", "status"}),
+    "sales_order_line": frozenset({"quantity", "unit_price"}),
     "purchase_request": frozenset({"status", "total_estimated_amount", "approved_by_user_id", "approved_at"}),
     "purchase_order_reference": frozenset({"status", "external_po_id", "currency", "total_amount", "approval_status"}),
     "purchase_order_line": frozenset({"quantity", "unit_price", "line_total"}),
