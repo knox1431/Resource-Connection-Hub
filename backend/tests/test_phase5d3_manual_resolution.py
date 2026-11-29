@@ -44,6 +44,27 @@ def _setup_org_and_two_conns(
             "base_url": test_provider_url,
         },
     ).json()["id"]
+    from tests.conftest import ensure_test_field_mapping
+
+    with get_session_factory()() as db:
+        for cid in (conn_1, conn_2):
+            for res_name, etype in (
+                ("products", "product"),
+                ("Item", "product"),
+                ("suppliers", "vendor"),
+                ("vendors", "vendor"),
+                ("customers", "customer"),
+                ("companies", "customer"),
+                ("contacts", "contact"),
+            ):
+                ensure_test_field_mapping(
+                    db,
+                    organization_id=org_id,
+                    connection_id=cid,
+                    external_resource=res_name,
+                    canonical_entity_type=etype,
+                )
+        db.commit()
     return headers, org_id, uuid.UUID(conn_1), uuid.UUID(conn_2)
 
 

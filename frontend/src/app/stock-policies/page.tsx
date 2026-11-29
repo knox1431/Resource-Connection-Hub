@@ -8,6 +8,7 @@ import {
   RchApiError,
   apiRequest,
 } from "@/lib/api";
+import { getActiveRole, isAdminRole, isApproverRole } from "@/lib/rbac";
 import {
   AlertBanner,
   Button,
@@ -21,6 +22,10 @@ import {
 } from "@/components/ui";
 
 export default function StockPoliciesPage() {
+  const role = getActiveRole();
+  const canEditPolicies = isAdminRole(role);
+  const canResolveConflicts = isApproverRole(role);
+
   const [connections, setConnections] = useState<ConnectionItem[]>([]);
   const [policies, setPolicies] = useState<OwnershipPolicyItem[]>([]);
   const [conflicts, setConflicts] = useState<OwnershipConflictItem[]>([]);
@@ -129,8 +134,9 @@ export default function StockPoliciesPage() {
   return (
     <div>
       <PageHeader
-        title="Stock policies"
-        subtitle="Entity and field source-of-truth ownership policies and manual conflict review. Protected inventory quantities, financial amounts, approvals, and consequential order states are never silently overwritten."
+        eyebrow="Operations"
+        title="Source of Truth"
+        subtitle="Choose which system wins when two connected apps disagree on a value."
         actions={
           <Button variant="secondary" loading={loading} onClick={loadAll}>
             Refresh
@@ -274,9 +280,15 @@ export default function StockPoliciesPage() {
             )}
 
             <div className="form-footer">
-              <Button type="submit" loading={saving}>
-                Save Ownership Policy
-              </Button>
+              {canEditPolicies ? (
+                <Button type="submit" loading={saving}>
+                  Save Ownership Policy
+                </Button>
+              ) : (
+                <span className="cell-muted">
+                  Requires Admin or Owner role to modify ownership policies.
+                </span>
+              )}
             </div>
           </form>
         </section>
@@ -388,31 +400,37 @@ export default function StockPoliciesPage() {
                     </td>
                     <td>
                       {cf.status === "open" ? (
-                        <div className="row" style={{ gap: 6 }}>
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            loading={
-                              resolvingKey === `${cf.id}:keep_existing`
-                            }
-                            onClick={() =>
-                              handleResolve(cf.id, "keep_existing")
-                            }
-                          >
-                            Keep Existing
-                          </Button>
-                          <Button
-                            size="sm"
-                            loading={
-                              resolvingKey === `${cf.id}:accept_incoming`
-                            }
-                            onClick={() =>
-                              handleResolve(cf.id, "accept_incoming")
-                            }
-                          >
-                            Accept Incoming
-                          </Button>
-                        </div>
+                        canResolveConflicts ? (
+                          <div className="row" style={{ gap: 6 }}>
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              loading={
+                                resolvingKey === `${cf.id}:keep_existing`
+                              }
+                              onClick={() =>
+                                handleResolve(cf.id, "keep_existing")
+                              }
+                            >
+                              Keep Existing
+                            </Button>
+                            <Button
+                              size="sm"
+                              loading={
+                                resolvingKey === `${cf.id}:accept_incoming`
+                              }
+                              onClick={() =>
+                                handleResolve(cf.id, "accept_incoming")
+                              }
+                            >
+                              Accept Incoming
+                            </Button>
+                          </div>
+                        ) : (
+                          <span className="cell-muted">
+                            Requires Approver, Admin, or Owner role
+                          </span>
+                        )
                       ) : (
                         <span className="mono cell-muted">
                           {cf.resolution_action} (

@@ -48,6 +48,17 @@ def _setup_two_connections(
             conn_obj = db.get(IntegrationConnection, cid)
             if conn_obj is not None:
                 conn_obj.extra_config = {**(conn_obj.extra_config or {}), "trusted_email_verification": True}
+        from tests.conftest import ensure_test_field_mapping
+
+        for cid in (conn_1, conn_2):
+            for res_name, etype in (("products", "product"), ("vendors", "vendor")):
+                ensure_test_field_mapping(
+                    db,
+                    organization_id=org_id,
+                    connection_id=uuid.UUID(cid),
+                    external_resource=res_name,
+                    canonical_entity_type=etype,
+                )
         db.commit()
     return headers, org_id, uuid.UUID(conn_1), uuid.UUID(conn_2)
 
@@ -63,6 +74,15 @@ def _sync_one(
     dedup_key: str,
     payload: dict,
 ):
+    from tests.conftest import ensure_test_field_mapping
+
+    ensure_test_field_mapping(
+        db,
+        organization_id=org_id,
+        connection_id=conn_id,
+        external_resource=resource,
+        canonical_entity_type=entity_type,
+    )
     ev, _ = enqueue_sync_event(
         db,
         organization_id=org_id,

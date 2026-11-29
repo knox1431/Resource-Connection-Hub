@@ -13,8 +13,10 @@ import pika
 
 from app.core.config import get_settings
 from app.core.database import get_session_factory
+from app.core.errors import NotFoundError
 from app.core.messaging import SYNC_QUEUE, declare_sync_topology
 from app.core.telemetry import configure_logging, configure_telemetry, set_correlation_id
+import app.modules.identity.models  # noqa: F401
 from app.modules.sync_engine.service import process_sync_event
 
 logger = logging.getLogger("rch.worker")
@@ -49,12 +51,21 @@ def process_message(body: bytes, properties: pika.BasicProperties) -> bool:
 
     msg_type = payload.get("type", "unknown")
     if msg_type == "sync.event.process" and payload.get("sync_event_id"):
+        try:
+            org_uuid = uuid.UUID(str(organization_id))
+            event_uuid = uuid.UUID(str(payload["sync_event_id"]))
+        except ValueError:
+            logger.error(
+                "Invalid UUID in message (corr=%s)", correlation_id
+            )
+            return False
+
         db = get_session_factory()()
         try:
             res = process_sync_event(
                 db,
-                organization_id=uuid.UUID(str(organization_id)),
-                sync_event_id=uuid.UUID(str(payload["sync_event_id"])),
+                organization_id=org_uuid,
+                sync_event_id=event_uuid,
             )
             logger.info(
                 "Worker processed sync_event=%s org=%s status=%s",
@@ -63,6 +74,14 @@ def process_message(body: bytes, properties: pika.BasicProperties) -> bool:
                 res.status,
             )
             return res.status != "dead_lettered"
+        except NotFoundError:
+            logger.error(
+                "SyncEvent %s not found for org=%s; sending to DLQ (corr=%s)",
+                event_uuid,
+                organization_id,
+                correlation_id,
+            )
+            return False
         finally:
             db.close()
 
@@ -87,7 +106,17 @@ def run_worker() -> None:
             logger.info("Worker connected to RabbitMQ queue=%s", SYNC_QUEUE)
 
             def _on_message(ch, method, properties, body):
-                ok = process_message(body, properties)
+                try:
+                    ok = process_message(body, properties)
+                except Exception:
+                    logger.exception("Unhandled worker error during message processing")
+                    # Requeue at most once for transient infrastructure errors; send repeated failures to DLQ
+                    ch.basic_nack(
+                        delivery_tag=method.delivery_tag,
+                        requeue=not bool(getattr(method, "redelivered", False)),
+                    )
+                    return
+
                 if ok:
                     ch.basic_ack(delivery_tag=method.delivery_tag)
                 else:

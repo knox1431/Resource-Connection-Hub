@@ -65,8 +65,28 @@ def test_phase5c_canonical_entities_sync_ownership_and_tenant_isolation(
             == 200
         )
 
+    from tests.conftest import ensure_test_field_mapping
+
     SessionLocal = get_session_factory()
     with SessionLocal() as db:
+        for cid in (conn_ims, conn_secondary):
+            for res_name, etype in (
+                ("products", "product"),
+                ("locations", "inventory_location"),
+                ("inventory", "inventory_balance"),
+                ("contacts", "contact"),
+                ("purchase_order_lines", "purchase_order_line"),
+                ("purchase_orders", "purchase_order_reference"),
+                ("goods_receipts", "goods_receipt"),
+                ("goods_receipt_lines", "goods_receipt_line"),
+            ):
+                ensure_test_field_mapping(
+                    db,
+                    organization_id=org_id,
+                    connection_id=cid,
+                    external_resource=res_name,
+                    canonical_entity_type=etype,
+                )
         # 1. Product with new Phase 5C fields & Decimal precision
         p_ev, _ = enqueue_sync_event(
             db,

@@ -11,6 +11,8 @@ import {
   HealthCheckResult,
   IntegrationDefinitionItem,
   RchApiError,
+  SyncEventItem,
+  SyncRunItem,
   apiRequest,
 } from "@/lib/api";
 import {
@@ -23,9 +25,11 @@ import {
   PageHeader,
   SectionCard,
   StatusBadge,
+  StepProgress,
   TableWrap,
   statusTone,
 } from "@/components/ui";
+import { getActiveRole, isAdminRole, isOperatorRole } from "@/lib/rbac";
 
 export default function ConnectionConfigurationPage() {
   const params = useParams();
@@ -39,6 +43,9 @@ export default function ConnectionConfigurationPage() {
   const [capabilities, setCapabilities] = useState<DiscoveredCapabilityItem[]>(
     []
   );
+  const [connSyncRuns, setConnSyncRuns] = useState<SyncRunItem[]>([]);
+  const [connFailedEvents, setConnFailedEvents] = useState<SyncEventItem[]>([]);
+  const [replayingId, setReplayingId] = useState<string | null>(null);
   const [healthResult, setHealthResult] = useState<HealthCheckResult | null>(
     null
   );
@@ -79,27 +86,39 @@ export default function ConnectionConfigurationPage() {
   const [importingOpenApi, setImportingOpenApi] = useState(false);
   const [activatingDefId, setActivatingDefId] = useState<string | null>(null);
   const [executingOp, setExecutingOp] = useState(false);
+  const [discovering, setDiscovering] = useState(false);
 
   async function loadAll() {
     setLoading(true);
     setError(null);
     try {
-      const [cData, dData, credData, capData] = await Promise.all([
-        apiRequest<ConnectionItem>(`/api/v1/connections/${connectionId}`),
-        apiRequest<IntegrationDefinitionItem[]>(
-          `/api/v1/connections/${connectionId}/definitions`
-        ),
-        apiRequest<CredentialSummaryItem[]>(
-          `/api/v1/connections/${connectionId}/credentials`
-        ),
-        apiRequest<DiscoveredCapabilityItem[]>(
-          `/api/v1/connections/${connectionId}/capabilities`
-        ).catch(() => []),
-      ]);
+      const [cData, dData, credData, capData, runsData, eventsData] =
+        await Promise.all([
+          apiRequest<ConnectionItem>(`/api/v1/connections/${connectionId}`),
+          apiRequest<IntegrationDefinitionItem[]>(
+            `/api/v1/connections/${connectionId}/definitions`
+          ),
+          apiRequest<CredentialSummaryItem[]>(
+            `/api/v1/connections/${connectionId}/credentials`
+          ),
+          apiRequest<DiscoveredCapabilityItem[]>(
+            `/api/v1/connections/${connectionId}/capabilities`
+          ).catch(() => []),
+          apiRequest<SyncRunItem[]>("/api/v1/sync/runs").catch(() => []),
+          apiRequest<SyncEventItem[]>("/api/v1/sync/events").catch(() => []),
+        ]);
       setConnection(cData);
       setDefinitions(dData);
       setCredentials(credData);
       setCapabilities(capData);
+      setConnSyncRuns(runsData.filter((r) => r.connection_id === connectionId));
+      setConnFailedEvents(
+        eventsData.filter(
+          (ev) =>
+            ev.connection_id === connectionId &&
+            (ev.status === "dead_lettered" || ev.status === "retrying")
+        )
+      );
       if (!defJson) {
         setDefJson(
           JSON.stringify(
@@ -280,6 +299,55 @@ export default function ConnectionConfigurationPage() {
     }
   }
 
+  async function handleRediscover() {
+    setError(null);
+    setNotice(null);
+    setDiscovering(true);
+    try {
+      const res = await apiRequest<{
+        metadata_supported: boolean;
+        discovery_source: string;
+        message: string;
+        capabilities: DiscoveredCapabilityItem[];
+      }>(`/api/v1/connections/${connectionId}/discover`, {
+        method: "POST",
+        body: { metadata_path: "/meta/schema" },
+      });
+      setNotice(
+        res.message || `Discovered ${res.capabilities.length} resource(s).`
+      );
+      await loadAll();
+    } catch (err) {
+      setError(
+        err instanceof RchApiError
+          ? err.message
+          : "Feature discovery failed."
+      );
+    } finally {
+      setDiscovering(false);
+    }
+  }
+
+  async function handleReplayEvent(eventId: string) {
+    setError(null);
+    setNotice(null);
+    setReplayingId(eventId);
+    try {
+      const res = await apiRequest<SyncEventItem>(
+        `/api/v1/sync/events/${eventId}/replay`,
+        { method: "POST" }
+      );
+      setNotice(`Retried event (${res.status}).`);
+      await loadAll();
+    } catch (err) {
+      setError(
+        err instanceof RchApiError ? err.message : "Retry failed."
+      );
+    } finally {
+      setReplayingId(null);
+    }
+  }
+
   async function handleCreateDefinition(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
@@ -425,42 +493,60 @@ export default function ConnectionConfigurationPage() {
 
   const activeDef = definitions.find((d) => d.status === "active");
   const hasActiveCredential = credentials.some((cr) => cr.status === "active");
+  const role = getActiveRole();
+  const canAdmin = isAdminRole(role);
+  const canOperate = isOperatorRole(role);
 
   return (
     <div>
       <PageHeader
+        eyebrow="Connected Apps · System Details"
         breadcrumb={
           <Link href="/connections" className="btn btn-secondary btn-sm">
-            &larr; Back to Connections
+            &larr; Back to Connected Systems
           </Link>
         }
         title={
-          connection ? connection.name : "Connection configuration"
+          connection ? connection.name : "System Details"
         }
-        subtitle="Manage encrypted credentials, health verification, versioned integration definitions, and live test execution."
+        subtitle="View connection health, manage login credentials, and inspect technical settings."
         actions={
           connection && (
             <>
-              <Button loading={checkingHealth} onClick={handleHealthCheck}>
-                Run Health Check
-              </Button>
-              {(connection.auth_method === "oauth2_auth_code_pkce" ||
-                connection.auth_method === "oauth2_client_credentials") && (
-                <Button
-                  variant="secondary"
-                  loading={refreshingToken}
-                  onClick={handleRefreshToken}
-                >
-                  Refresh OAuth Token
+              {canOperate && (
+                <Button loading={checkingHealth} onClick={handleHealthCheck}>
+                  Run Health Check
                 </Button>
               )}
-              <Button
-                variant="danger"
-                disabled={!hasActiveCredential}
-                onClick={() => setConfirmRevoke(true)}
-              >
-                Revoke Active Credentials
-              </Button>
+              {canOperate && (
+                <Button
+                  variant="secondary"
+                  loading={discovering}
+                  onClick={handleRediscover}
+                >
+                  Re-discover Features
+                </Button>
+              )}
+              {canOperate &&
+                (connection.auth_method === "oauth2_auth_code_pkce" ||
+                  connection.auth_method === "oauth2_client_credentials") && (
+                  <Button
+                    variant="secondary"
+                    loading={refreshingToken}
+                    onClick={handleRefreshToken}
+                  >
+                    Refresh OAuth Token
+                  </Button>
+                )}
+              {canAdmin && (
+                <Button
+                  variant="danger"
+                  disabled={!hasActiveCredential}
+                  onClick={() => setConfirmRevoke(true)}
+                >
+                  Revoke Active Credentials
+                </Button>
+              )}
             </>
           )
         }
@@ -508,10 +594,10 @@ export default function ConnectionConfigurationPage() {
       ) : (
         connection && (
           <>
-            <SectionCard title="Connection Summary">
-              <div className="grid grid-3">
+            <SectionCard title="Connection Overview">
+              <div className="grid grid-4">
                 <div>
-                  <div className="label">Base URL</div>
+                  <div className="label">Endpoint URL</div>
                   <div
                     className="mono cell-wrap"
                     style={{ marginTop: 4, color: "var(--text-primary)" }}
@@ -520,12 +606,28 @@ export default function ConnectionConfigurationPage() {
                   </div>
                 </div>
                 <div>
-                  <div className="label">Authentication Method</div>
+                  <div className="label">Authentication</div>
                   <div
                     className="mono"
                     style={{ marginTop: 4, color: "var(--text-primary)" }}
                   >
                     {connection.auth_method}
+                  </div>
+                </div>
+                <div>
+                  <div className="label">Last Successful Sync</div>
+                  <div
+                    className="cell-muted"
+                    style={{ marginTop: 4, color: "var(--text-primary)" }}
+                  >
+                    {(() => {
+                      const lastOk = connSyncRuns.find(
+                        (r) => r.status === "completed" && r.completed_at
+                      );
+                      return lastOk?.completed_at
+                        ? new Date(lastOk.completed_at).toLocaleString()
+                        : "No completed syncs yet";
+                    })()}
                   </div>
                 </div>
                 <div>
@@ -563,6 +665,41 @@ export default function ConnectionConfigurationPage() {
                 </div>
               </div>
             </SectionCard>
+
+            <StepProgress
+              steps={[
+                {
+                  label: "Store Credentials",
+                  state: hasActiveCredential ? "done" : "active",
+                },
+                {
+                  label: "Verify Health",
+                  state:
+                    connection.health_status === "healthy"
+                      ? "done"
+                      : hasActiveCredential
+                        ? "active"
+                        : "pending",
+                },
+                {
+                  label: "Activate Definition",
+                  state: activeDef
+                    ? "done"
+                    : connection.health_status === "healthy"
+                      ? "active"
+                      : "pending",
+                },
+                {
+                  label: "Discover Capabilities",
+                  state:
+                    capabilities.length > 0
+                      ? "done"
+                      : activeDef
+                        ? "active"
+                        : "pending",
+                },
+              ]}
+            />
 
             <div className="grid grid-2" style={{ marginBottom: 20 }}>
               <section className="card" style={{ marginBottom: 0 }}>
@@ -806,9 +943,15 @@ export default function ConnectionConfigurationPage() {
                       </>
                     )}
                     <div className="form-footer">
-                      <Button type="submit" loading={savingCred}>
-                        Encrypt &amp; Save Credentials
-                      </Button>
+                      {canAdmin ? (
+                        <Button type="submit" loading={savingCred}>
+                          Encrypt &amp; Save Credentials
+                        </Button>
+                      ) : (
+                        <span className="cell-muted">
+                          Admin or Owner role required to store credentials.
+                        </span>
+                      )}
                     </div>
                   </form>
                 )}
@@ -816,18 +959,129 @@ export default function ConnectionConfigurationPage() {
             </div>
 
             <SectionCard
+              title="Synchronization"
+              count={connSyncRuns.length}
+              subtitle="Recent sync runs and failed updates for this connection. Scheduled background polling is not yet enabled; trigger manual runs on Synchronization."
+              actions={
+                <Link href="/sync" className="btn btn-secondary btn-sm">
+                  Open Synchronization &rarr;
+                </Link>
+              }
+            >
+              {connFailedEvents.length > 0 && (
+                <div style={{ marginBottom: 14 }}>
+                  <AlertBanner
+                    tone="warning"
+                    title={`${connFailedEvents.length} failed update${connFailedEvents.length === 1 ? "" : "s"} needing attention`}
+                    message="You can safely retry failed records below once the connection is healthy."
+                  />
+                  <TableWrap>
+                    <table className="table">
+                      <thead>
+                        <tr>
+                          <th>Record</th>
+                          <th>Status</th>
+                          <th>Last Error</th>
+                          <th>Action</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {connFailedEvents.map((ev) => (
+                          <tr key={ev.id}>
+                            <td className="mono">
+                              {ev.external_resource}:{ev.external_record_id}
+                            </td>
+                            <td>
+                              <StatusBadge tone={statusTone(ev.status)} dot>
+                                {ev.status}
+                              </StatusBadge>
+                            </td>
+                            <td className="cell-muted cell-wrap">
+                              {ev.last_error_message || "—"}
+                            </td>
+                            <td>
+                              {canOperate && (
+                                <Button
+                                  size="sm"
+                                  loading={replayingId === ev.id}
+                                  onClick={() => handleReplayEvent(ev.id)}
+                                >
+                                  Retry
+                                </Button>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </TableWrap>
+                </div>
+              )}
+
+              {connSyncRuns.length === 0 ? (
+                <EmptyState
+                  title="No synchronization runs yet"
+                  description="Trigger a manual synchronization run on the Synchronization page."
+                />
+              ) : (
+                <TableWrap>
+                  <table className="table">
+                    <thead>
+                      <tr>
+                        <th>Resource &amp; Mode</th>
+                        <th>Status</th>
+                        <th>Processed</th>
+                        <th>Completed</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {connSyncRuns.slice(0, 5).map((r) => (
+                        <tr key={r.id}>
+                          <td className="mono">
+                            {r.external_resource} ({r.mode})
+                          </td>
+                          <td>
+                            <StatusBadge tone={statusTone(r.status)} dot>
+                              {r.status}
+                            </StatusBadge>
+                          </td>
+                          <td className="mono">
+                            {r.events_processed} ok / {r.events_dead_lettered} failed
+                          </td>
+                          <td className="cell-muted">
+                            {r.completed_at
+                              ? new Date(r.completed_at).toLocaleString()
+                              : "In progress"}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </TableWrap>
+              )}
+            </SectionCard>
+
+            <CollapsiblePanel
+              title="Advanced settings"
+              subtitle="Integration definitions, OpenAPI import, and manual test execution."
+              badge={<StatusBadge tone="neutral">For Administrators</StatusBadge>}
+              defaultOpen={false}
+            >
+            <SectionCard
               title="Integration Definitions"
               count={definitions.length}
               subtitle="Versioned declarative endpoint, pagination, timeout, and rate-limit rules for outbound calls."
               actions={
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  loading={generatingDef}
-                  onClick={handleGenerateDefaultDefinition}
-                >
-                  Generate &amp; Activate Adapter Definition
-                </Button>
+                canAdmin ? (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    loading={generatingDef}
+                    onClick={handleGenerateDefaultDefinition}
+                  >
+                    Generate &amp; Activate Adapter Definition
+                  </Button>
+                ) : undefined
               }
             >
               {definitions.length === 0 ? (
@@ -956,9 +1210,11 @@ export default function ConnectionConfigurationPage() {
                       />
                       Paginate all pages
                     </label>
-                    <Button type="submit" loading={executingOp}>
-                      Execute via Integration Engine
-                    </Button>
+                    {canOperate && (
+                      <Button type="submit" loading={executingOp}>
+                        Execute via Integration Engine
+                      </Button>
+                    )}
                   </div>
                 </form>
                 {execResult && (
@@ -1064,8 +1320,10 @@ export default function ConnectionConfigurationPage() {
               )}
             </SectionCard>
 
-            <CollapsiblePanel
-              title="New Integration Definition (JSON)"
+            {canAdmin && (
+              <>
+                <CollapsiblePanel
+                  title="New Integration Definition (JSON)"
               subtitle="Create and validate a new versioned integration definition payload."
               badge={<StatusBadge tone="neutral">Advanced JSON</StatusBadge>}
               defaultOpen={false}
@@ -1122,14 +1380,17 @@ export default function ConnectionConfigurationPage() {
                 </div>
               </form>
             </CollapsiblePanel>
+              </>
+            )}
+            </CollapsiblePanel>
           </>
         )
       )}
 
       <ConfirmDialog
         open={confirmRevoke}
-        title="Revoke active credentials?"
-        description="This immediately marks the active encrypted credential version as revoked. Outbound API calls, sync runs, and workflow actions using this connection will fail until new credentials are stored."
+        title="Revoke credentials &amp; disconnect?"
+        description="This revokes the active encrypted credential version so RCH stops calling this provider. Existing canonical business records and audit history are preserved."
         confirmLabel="Revoke Credentials"
         confirmTone="danger"
         loading={revokingCred}

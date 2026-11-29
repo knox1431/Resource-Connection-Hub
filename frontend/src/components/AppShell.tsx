@@ -1,32 +1,44 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
+import { AnimatePresence, MotionConfig, motion } from "motion/react";
+import gsap from "gsap";
 import {
   AuthSession,
   RchApiError,
+  SESSION_EXPIRED_EVENT,
   apiRequest,
   loadSession,
+  logoutSession,
   saveSession,
 } from "@/lib/api";
-import { AlertBanner, Button } from "@/components/ui";
+import { MemberRole, OPERATOR_ROLES, getActiveRole, hasAnyRole } from "@/lib/rbac";
+import { AlertBanner, Button, StatusBadge } from "@/components/ui";
 
 interface NavItem {
   href: string;
   label: string;
-  group: "platform" | "operations" | "governance";
+  group: "home" | "integrations" | "operations" | "admin";
+  keywords?: string;
+  allowedRoles?: readonly MemberRole[];
 }
 
 const NAV_ITEMS: NavItem[] = [
-  { href: "/", label: "Overview", group: "platform" },
-  { href: "/connections", label: "Connections", group: "platform" },
-  { href: "/discovery", label: "Capability discovery", group: "platform" },
-  { href: "/mappings", label: "Field mapping", group: "operations" },
-  { href: "/sync", label: "Synchronization activity", group: "operations" },
-  { href: "/workflows", label: "Workflow execution", group: "operations" },
-  { href: "/stock-policies", label: "Stock policies", group: "governance" },
-  { href: "/audit", label: "Audit and settings", group: "governance" },
+  { href: "/", label: "Home", group: "home", keywords: "overview dashboard status" },
+  { href: "/connections", label: "Connected Systems", group: "integrations", keywords: "connections integrations hubspot erpnext odoo manifest" },
+  { href: "/sync", label: "Synchronization", group: "operations", keywords: "data updates sync runs dead letter retry" },
+  { href: "/identity-review", label: "Review Conflicts", group: "operations", keywords: "identity resolution ambiguity duplicates review matches", allowedRoles: OPERATOR_ROLES },
+  { href: "/mappings", label: "Field Mapping", group: "operations", keywords: "field matching transform rules" },
+  { href: "/stock-policies", label: "Source of Truth", group: "operations", keywords: "stock policies ownership conflicts" },
+  { href: "/audit", label: "Team & Permissions", group: "admin", keywords: "audit settings members governance privacy activity" },
+];
+
+const QUICK_JUMP_EXTRA: NavItem[] = [
+  { href: "/discovery", label: "Available Features", group: "integrations", keywords: "capability discovery metadata schema" },
+  { href: "/workflows", label: "Order Approvals", group: "operations", keywords: "workflows procurement approval" },
+  { href: "/catalog", label: "Business Records (Internal)", group: "operations", keywords: "canonical catalog customers products inventory" },
 ];
 
 function NavIcon({ href }: { href: string }) {
@@ -97,6 +109,36 @@ function NavIcon({ href }: { href: string }) {
           <path d="M8 2L13.5 4.5V8c0 3.2-2.2 5.2-5.5 6-3.3-.8-5.5-2.8-5.5-6V4.5L8 2z" />
         </svg>
       );
+    case "/catalog?tab=inventory-balances":
+      return (
+        <svg {...common}>
+          <path d="M2.5 5.5L8 2.5l5.5 3v5L8 13.5l-5.5-3v-5z" />
+          <path d="M2.5 5.5L8 8.5l5.5-3M8 8.5v5" />
+        </svg>
+      );
+    case "/catalog":
+      return (
+        <svg {...common}>
+          <rect x="2.5" y="2.5" width="11" height="11" rx="1.5" />
+          <path d="M5.5 6h5M5.5 8.5h5M5.5 11h3" />
+        </svg>
+      );
+    case "/identity-review":
+      return (
+        <svg {...common}>
+          <circle cx="6" cy="5.5" r="2.2" />
+          <path d="M2.5 13c0-2 1.6-3.2 3.5-3.2s3.5 1.2 3.5 3.2" />
+          <path d="M11 6l1.5 1.5L15 5" />
+        </svg>
+      );
+    case "/audit":
+      return (
+        <svg {...common}>
+          <circle cx="6" cy="5.5" r="2" />
+          <path d="M2.5 12.5c0-1.8 1.5-3 3.5-3s3.5 1.2 3.5 3" />
+          <path d="M11 4.5h3M11 7.5h3M11 10.5h2" />
+        </svg>
+      );
     default:
       return (
         <svg {...common}>
@@ -108,9 +150,15 @@ function NavIcon({ href }: { href: string }) {
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
+  const router = useRouter();
   const [session, setSession] = useState<AuthSession | null>(null);
   const [ready, setReady] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [cmdOpen, setCmdOpen] = useState(false);
+  const [cmdQuery, setCmdQuery] = useState("");
+  const [currentSearch, setCurrentSearch] = useState("");
+  const mainRef = useRef<HTMLElement>(null);
 
   // Auth form state
   const [authMode, setAuthMode] = useState<"login" | "register">("login");
@@ -125,11 +173,64 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     setSession(loadSession());
     setReady(true);
+
+    function onSessionExpired() {
+      setSession(null);
+      setAuthError("Your session has expired. Please sign in again.");
+    }
+    function onStorage(e: StorageEvent) {
+      if (e.key === "rch_auth_session_v1") {
+        setSession(loadSession());
+      }
+    }
+    window.addEventListener(SESSION_EXPIRED_EVENT, onSessionExpired);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener(SESSION_EXPIRED_EVENT, onSessionExpired);
+      window.removeEventListener("storage", onStorage);
+    };
   }, []);
 
   useEffect(() => {
     setMobileNavOpen(false);
+    setCmdOpen(false);
+    if (typeof window !== "undefined") {
+      setCurrentSearch(window.location.search);
+    }
   }, [pathname]);
+
+  useEffect(() => {
+    if (!mainRef.current || typeof window === "undefined") return;
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const ctx = gsap.context(() => {
+      gsap.fromTo(
+        mainRef.current,
+        { opacity: 0, y: 6 },
+        {
+          opacity: 1,
+          y: 0,
+          duration: 0.28,
+          ease: "power2.out",
+          clearProps: "transform,opacity",
+        }
+      );
+    }, mainRef);
+    return () => ctx.revert();
+  }, [pathname]);
+
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCmdOpen((prev) => !prev);
+        setCmdQuery("");
+      } else if (e.key === "Escape") {
+        setCmdOpen(false);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   async function handleAuthSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -186,8 +287,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     window.location.reload();
   }
 
-  function handleSignOut() {
-    saveSession(null);
+  async function handleSignOut() {
+    await logoutSession();
     setSession(null);
   }
 
@@ -213,7 +314,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 Resource Coordination Hub
               </div>
               <div className="brand-sub">
-                Integration & business-process control plane
+                Connect your business systems. Manage your operations in one place.
               </div>
             </div>
           </div>
@@ -350,31 +451,64 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   const isNavActive = (href: string) => {
     if (href === "/") return pathname === "/";
+    if (href.includes("?")) {
+      const [base, query] = href.split("?");
+      return pathname === base && currentSearch.includes(query);
+    }
+    if (href === "/catalog" && currentSearch.includes("tab=inventory-balances")) {
+      return false;
+    }
     return pathname === href || pathname.startsWith(`${href}/`);
   };
+
+  const activeRole = getActiveRole(session);
+  const visibleNavItems = NAV_ITEMS.filter(
+    (item) => !item.allowedRoles || hasAnyRole(activeRole, item.allowedRoles)
+  );
+  const allQuickJumpItems = [...visibleNavItems, ...QUICK_JUMP_EXTRA];
+  const currentNav = allQuickJumpItems.find((item) => isNavActive(item.href));
+  const activeOrg = session.organizations.find((o) => o.id === session.activeOrganizationId);
+  const cmdMatches = allQuickJumpItems.filter(
+    (item) =>
+      !cmdQuery.trim() ||
+      item.label.toLowerCase().includes(cmdQuery.trim().toLowerCase()) ||
+      item.href.toLowerCase().includes(cmdQuery.trim().toLowerCase()) ||
+      (item.keywords && item.keywords.toLowerCase().includes(cmdQuery.trim().toLowerCase()))
+  );
 
   const renderGroup = (
     group: NavItem["group"],
     label: string
-  ) => (
-    <div key={group}>
-      <div className="nav-section-label">{label}</div>
-      <div className="nav">
-        {NAV_ITEMS.filter((item) => item.group === group).map((item) => (
-          <Link
-            key={item.href}
-            href={item.href}
-            className={`nav-link ${isNavActive(item.href) ? "active" : ""}`}
-          >
-            <NavIcon href={item.href} />
-            <span>{item.label}</span>
-          </Link>
-        ))}
+  ) => {
+    const items = visibleNavItems.filter((item) => item.group === group);
+    if (items.length === 0) return null;
+    return (
+      <div key={group}>
+        <div className="nav-section-label">{label}</div>
+        <div className="nav">
+          {items.map((item) => (
+            <Link
+              key={item.href}
+              href={item.href}
+              title={sidebarCollapsed ? item.label : undefined}
+              className={`nav-link ${isNavActive(item.href) ? "active" : ""}`}
+              onClick={() => {
+                setCurrentSearch(
+                  item.href.includes("?") ? `?${item.href.split("?")[1]}` : ""
+                );
+              }}
+            >
+              <NavIcon href={item.href} />
+              <span className="nav-label">{item.label}</span>
+            </Link>
+          ))}
+        </div>
       </div>
-    </div>
-  );
+    );
+  };
 
   return (
+    <MotionConfig reducedMotion="user">
     <div className="layout">
       <div className="mobile-header">
         <div className="sidebar-brand" style={{ padding: 0 }}>
@@ -397,10 +531,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         onClick={() => setMobileNavOpen(false)}
       />
 
-      <aside className={`sidebar ${mobileNavOpen ? "open" : ""}`} aria-label="Primary navigation">
+      <aside
+        className={`sidebar ${mobileNavOpen ? "open" : ""} ${sidebarCollapsed ? "collapsed" : ""}`.trim()}
+        aria-label="Primary navigation"
+      >
         <div className="sidebar-brand">
           <div className="brand-mark">RC</div>
-          <div>
+          <div className="brand-text">
             <div className="brand">RCH Platform</div>
             <div className="brand-sub">Resource Coordination Hub</div>
           </div>
@@ -425,9 +562,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </div>
 
         <nav className="stack-sm">
-          {renderGroup("platform", "Integrations")}
+          {renderGroup("home", "Home")}
+          {renderGroup("integrations", "Integrations")}
           {renderGroup("operations", "Operations")}
-          {renderGroup("governance", "Governance")}
+          {renderGroup("admin", "Administration")}
         </nav>
 
         <div className="sidebar-footer">
@@ -436,19 +574,107 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <div className="user-chip-email mono">{session.user.email}</div>
           </div>
           <Button
+            variant="ghost"
+            size="sm"
+            style={{ width: "100%", marginBottom: 6 }}
+            onClick={() => setSidebarCollapsed((prev) => !prev)}
+          >
+            {sidebarCollapsed ? "Expand" : "Collapse sidebar"}
+          </Button>
+          <Button
             variant="secondary"
             size="sm"
             style={{ width: "100%" }}
             onClick={handleSignOut}
           >
-            Sign out
+            {sidebarCollapsed ? "Exit" : "Sign out"}
           </Button>
         </div>
       </aside>
 
       <div className="main-wrap">
-        <main className="main">{children}</main>
+        <header className="topbar">
+          <div className="topbar-left">
+            <span className="topbar-context">
+              {currentNav ? currentNav.label : "Resource Coordination Hub"}
+            </span>
+            {activeOrg && (
+              <StatusBadge tone="info">
+                {activeOrg.name} • {activeOrg.role || "member"}
+              </StatusBadge>
+            )}
+          </div>
+          <div className="topbar-right">
+            <button
+              type="button"
+              className="cmd-trigger"
+              onClick={() => {
+                setCmdOpen(true);
+                setCmdQuery("");
+              }}
+            >
+              <span>Quick jump...</span>
+              <span className="kbd-hint">⌘K</span>
+            </button>
+            <StatusBadge tone="neutral">{session.user.full_name}</StatusBadge>
+          </div>
+        </header>
+        <main ref={mainRef} className="main">{children}</main>
       </div>
+
+      <AnimatePresence>
+      {cmdOpen && (
+        <motion.div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Quick navigation"
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          transition={{ duration: 0.16 }}
+          onClick={() => setCmdOpen(false)}
+        >
+          <motion.div
+            className="modal-panel"
+            initial={{ opacity: 0, scale: 0.97, y: 6 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            exit={{ opacity: 0, scale: 0.97, y: 6 }}
+            transition={{ duration: 0.2, ease: "easeOut" }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="modal-title">Quick jump</h3>
+            <p className="modal-desc">Navigate to any permitted RCH workspace.</p>
+            <input
+              autoFocus
+              className="input"
+              aria-label="Filter routes"
+              placeholder="Type a page name..."
+              value={cmdQuery}
+              onChange={(e) => setCmdQuery(e.target.value)}
+              style={{ marginBottom: 12 }}
+            />
+            <div className="stack-sm">
+              {cmdMatches.map((item) => (
+                <Button
+                  key={item.href}
+                  variant={isNavActive(item.href) ? "primary" : "secondary"}
+                  style={{ justifyContent: "space-between", width: "100%" }}
+                  onClick={() => {
+                    setCmdOpen(false);
+                    router.push(item.href);
+                  }}
+                >
+                  <span>{item.label}</span>
+                  <span className="mono" style={{ opacity: 0.7 }}>{item.href}</span>
+                </Button>
+              ))}
+            </div>
+          </motion.div>
+        </motion.div>
+      )}
+      </AnimatePresence>
     </div>
+    </MotionConfig>
   );
 }

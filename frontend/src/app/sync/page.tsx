@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import Link from "next/link";
 import {
   ConnectionItem,
   RchApiError,
@@ -19,6 +20,7 @@ import {
   TableWrap,
   statusTone,
 } from "@/components/ui";
+import { getActiveRole, isOperatorRole } from "@/lib/rbac";
 
 export default function SynchronizationActivityPage() {
   const [connections, setConnections] = useState<ConnectionItem[]>([]);
@@ -143,26 +145,49 @@ export default function SynchronizationActivityPage() {
     }
   }
 
+  const canOperate = isOperatorRole(getActiveRole());
+  const awaitingReviewCount = events.filter(
+    (ev) => ev.status === "awaiting_review"
+  ).length;
+
   return (
     <div>
       <PageHeader
-        title="Synchronization activity"
-        subtitle="At-least-once synchronization pipeline with idempotent deduplication, transactional outbox dispatch, dead-letter tracking, and replay."
+        eyebrow="Operations"
+        title="Synchronization"
+        subtitle="Run data updates and review or retry any updates that failed."
         actions={
           <>
-            <Button
-              variant="secondary"
-              loading={dispatching}
-              onClick={handleDispatchOutbox}
-            >
-              Dispatch Outbox
-            </Button>
+            {canOperate && (
+              <Button
+                variant="secondary"
+                loading={dispatching}
+                onClick={handleDispatchOutbox}
+              >
+                Dispatch Outbox
+              </Button>
+            )}
             <Button variant="secondary" loading={loading} onClick={loadAll}>
               Refresh
             </Button>
           </>
         }
       />
+
+      {awaitingReviewCount > 0 && (
+        <div style={{ marginBottom: 16 }}>
+          <AlertBanner
+            tone="warning"
+            title={`${awaitingReviewCount} event${awaitingReviewCount === 1 ? "" : "s"} awaiting identity review`}
+            message="Ambiguous customer or vendor matches paused ingestion to prevent silent duplicates. Open Identity Review to resolve matches."
+          />
+          <div style={{ marginTop: 8 }}>
+            <Link href="/identity-review" className="btn btn-primary btn-sm">
+              Review Matches &rarr;
+            </Link>
+          </div>
+        </div>
+      )}
 
       {error && (
         <AlertBanner
@@ -266,9 +291,15 @@ export default function SynchronizationActivityPage() {
               </div>
             </div>
             <div className="form-footer">
-              <Button type="submit" loading={triggering} disabled={!connId}>
-                Run Synchronization
-              </Button>
+              {canOperate ? (
+                <Button type="submit" loading={triggering} disabled={!connId}>
+                  Run Synchronization
+                </Button>
+              ) : (
+                <span className="cell-muted">
+                  Operator role or higher required to trigger synchronization runs.
+                </span>
+              )}
             </div>
           </form>
         )}
@@ -356,6 +387,7 @@ export default function SynchronizationActivityPage() {
             onChange={(e) => setStatusFilter(e.target.value)}
           >
             <option value="">All statuses</option>
+            <option value="awaiting_review">awaiting_review</option>
             <option value="dead_lettered">dead_lettered</option>
             <option value="retrying">retrying</option>
             <option value="processed">processed</option>
@@ -411,16 +443,25 @@ export default function SynchronizationActivityPage() {
                       {ev.last_error_message || "—"}
                     </td>
                     <td>
-                      {(ev.status === "dead_lettered" ||
-                        ev.status === "retrying") && (
-                        <Button
-                          size="sm"
-                          loading={replayingId === ev.id}
-                          onClick={() => handleReplay(ev.id)}
+                      {ev.status === "awaiting_review" && (
+                        <Link
+                          href="/identity-review"
+                          className="btn btn-secondary btn-sm"
                         >
-                          Replay
-                        </Button>
+                          Review Match
+                        </Link>
                       )}
+                      {canOperate &&
+                        (ev.status === "dead_lettered" ||
+                          ev.status === "retrying") && (
+                          <Button
+                            size="sm"
+                            loading={replayingId === ev.id}
+                            onClick={() => handleReplay(ev.id)}
+                          >
+                            Replay
+                          </Button>
+                        )}
                     </td>
                   </tr>
                 ))}

@@ -1351,8 +1351,8 @@ class OdooImsAdapter(ProviderAdapter):
                 "items_path": "result",
                 "max_pages": 50,
             },
-            supports_webhooks=True,
-            webhook_signature_header="X-Odoo-Signature",
+            supports_webhooks=False,
+            webhook_signature_header=None,
             supports_polling=True,
             supports_token_refresh=False,
             supports_remote_revocation=False,
@@ -1360,6 +1360,7 @@ class OdooImsAdapter(ProviderAdapter):
             known_restrictions=[
                 "Odoo Online 'One App Free' and 'Standard' plans do NOT permit external API access; 'Custom' plan, Odoo.sh, or self-hosted Odoo is required.",
                 "Odoo JSON-RPC requires database name, user login, and user API key (or password).",
+                "Odoo 18 Community does not natively provide outbound HMAC-signed webhook subscriptions; scheduled polling is the default synchronization mechanism.",
                 "Stage 3C enables read & list operations only; write, reservation, and stock receipt validation operations remain disabled.",
             ],
             env_var_names=["ODOO_API_KEY", "ODOO_URL", "ODOO_DB", "ODOO_USERNAME"],

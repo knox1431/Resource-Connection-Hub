@@ -16,9 +16,15 @@ import {
   PageHeader,
   SectionCard,
   StatusBadge,
+  StepProgress,
   TableWrap,
   statusTone,
 } from "@/components/ui";
+import {
+  getActiveRole,
+  isApproverRole,
+  isOperatorRole,
+} from "@/lib/rbac";
 
 interface SalesOrderSummary {
   id: string;
@@ -181,16 +187,27 @@ export default function WorkflowExecutionPage() {
     selectedInvConn?.is_test_provider || selectedProcConn?.is_test_provider
   );
 
+  const role = getActiveRole();
+  const canOperate = isOperatorRole(role);
+  const canApprove = isApproverRole(role);
+
   return (
     <div>
       <PageHeader
-        title="Workflow execution"
-        subtitle="Order-to-Procurement orchestration with durable checkpoints, approval gates, uncertain-outcome reconciliation, and supported compensation."
+        eyebrow="My Business"
+        title="Order Approvals"
+        subtitle="Track stock checks and approve or reject purchase requests."
         actions={
           <Button variant="secondary" loading={loading} onClick={loadAll}>
             Refresh
           </Button>
         }
+      />
+
+      <AlertBanner
+        tone="info"
+        title="Adapter write guardrails"
+        message="Real ERP purchase-order writes are disabled on read-only production adapters; end-to-end procurement write execution is supported on the non-production Local Test Provider."
       />
 
       {error && (
@@ -291,15 +308,21 @@ export default function WorkflowExecutionPage() {
             )}
 
             <div className="form-footer">
-              <Button
-                type="submit"
-                loading={starting}
-                disabled={
-                  !salesOrderId || !inventoryConnId || !procurementConnId
-                }
-              >
-                Start Order-to-Procurement
-              </Button>
+              {canOperate ? (
+                <Button
+                  type="submit"
+                  loading={starting}
+                  disabled={
+                    !salesOrderId || !inventoryConnId || !procurementConnId
+                  }
+                >
+                  Start Order-to-Procurement
+                </Button>
+              ) : (
+                <span className="cell-muted">
+                  Operator role or higher required to start workflow executions.
+                </span>
+              )}
             </div>
           </form>
         )}
@@ -339,7 +362,7 @@ export default function WorkflowExecutionPage() {
                     </div>
                   </div>
                   <div className="row">
-                    {wf.status === "awaiting_approval" && (
+                    {canApprove && wf.status === "awaiting_approval" && (
                       <>
                         <Button
                           size="sm"
@@ -359,7 +382,7 @@ export default function WorkflowExecutionPage() {
                         </Button>
                       </>
                     )}
-                    {wf.status === "uncertain_outcome" && (
+                    {canOperate && wf.status === "uncertain_outcome" && (
                       <Button
                         size="sm"
                         loading={busyAction === `${wf.id}:reconcile`}
@@ -368,7 +391,8 @@ export default function WorkflowExecutionPage() {
                         Reconcile Uncertain Write
                       </Button>
                     )}
-                    {Boolean(wf.context_payload.external_reservation_ref) &&
+                    {canOperate &&
+                      Boolean(wf.context_payload.external_reservation_ref) &&
                       wf.status !== "compensated" && (
                         <Button
                           variant="secondary"
@@ -384,9 +408,10 @@ export default function WorkflowExecutionPage() {
                 </div>
 
                 {wf.steps.length > 0 && (
-                  <div className="step-strip">
-                    {wf.steps.map((s) => {
-                      const cls =
+                  <StepProgress
+                    steps={wf.steps.map((s) => ({
+                      label: `${s.step_index}. ${s.step_name}`,
+                      state:
                         s.status === "completed"
                           ? "done"
                           : s.status === "failed" || s.status === "rejected"
@@ -395,18 +420,9 @@ export default function WorkflowExecutionPage() {
                                 s.status === "running" ||
                                 s.status === "uncertain_outcome"
                               ? "active"
-                              : "";
-                      return (
-                        <span
-                          key={s.id}
-                          className={`step-pill ${cls}`.trim()}
-                        >
-                          <span className="mono">{s.step_index}.</span>
-                          <span>{s.step_name}</span>
-                        </span>
-                      );
-                    })}
-                  </div>
+                              : "pending",
+                    }))}
+                  />
                 )}
 
                 {wf.error_message && (

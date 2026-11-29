@@ -42,9 +42,9 @@ class CreateInventoryLocationRequest(CanonicalPayloadBase):
 class UpsertInventoryBalanceRequest(CanonicalPayloadBase):
     product_id: uuid.UUID
     location_id: uuid.UUID
-    on_hand_qty: Decimal
-    reserved_qty: Decimal = Decimal("0")
-    available_qty: Decimal | None = None
+    on_hand_qty: Decimal = Field(ge=0)
+    reserved_qty: Decimal = Field(default=Decimal("0"), ge=0)
+    available_qty: Decimal | None = Field(default=None, ge=0)
 
 
 class CreateVendorRequest(CanonicalPayloadBase):
@@ -55,10 +55,12 @@ class CreateVendorRequest(CanonicalPayloadBase):
 
 
 class SalesOrderLineInput(BaseModel):
+    line_number: int | None = Field(default=None, ge=1)
     product_id: uuid.UUID | None = None
     sku: str = Field(min_length=1, max_length=120)
+    uom: str | None = Field(default=None, max_length=64)
     quantity: Decimal = Field(gt=0)
-    unit_price: Decimal = Decimal("0")
+    unit_price: Decimal = Field(ge=0)
 
 
 class CreateSalesOrderRequest(CanonicalPayloadBase):

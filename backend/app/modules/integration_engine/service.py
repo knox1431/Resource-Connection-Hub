@@ -13,6 +13,7 @@ from app.modules.audit.service import record_audit_event
 from app.modules.connector_registry.models import ConnectorManifest
 from app.modules.integration_engine.adapters import (
     ProviderAdapter,
+    SystemCategory,
     evaluate_provider_readiness,
     get_provider_adapter,
     list_provider_adapters,
@@ -502,6 +503,213 @@ def get_active_definition_or_400(
     return defn
 
 
+_ODOO_MODEL_TO_RESOURCE: dict[str, str] = {
+    "product.product": "products",
+    "stock.quant": "inventory",
+    "stock.location": "locations",
+    "res.partner": "vendors",
+    "purchase.order": "purchase_orders",
+    "stock.picking": "goods_receipts",
+}
+
+_PATH_TOKEN_TO_RESOURCE: tuple[tuple[str, str], ...] = (
+    ("/objects/contacts", "contacts"),
+    ("/properties/contacts", "contacts"),
+    ("/objects/companies", "companies"),
+    ("/properties/companies", "companies"),
+    ("/objects/deals", "deals"),
+    ("/properties/deals", "deals"),
+    ("/objects/products", "products"),
+    ("/properties/products", "products"),
+    ("/objects/line_items", "line_items"),
+    ("/properties/line_items", "line_items"),
+    ("/resource/supplier", "vendors"),
+    ("/resource/item", "products"),
+    ("/resource/purchase%20order", "purchase_orders"),
+    ("/resource/purchase order", "purchase_orders"),
+    ("/resource/purchase%20receipt", "goods_receipts"),
+    ("/resource/purchase receipt", "goods_receipts"),
+    ("/api/customers", "customers"),
+    ("/api/products", "products"),
+    ("/api/inventory", "inventory"),
+    ("/api/orders", "orders"),
+    ("/api/reservations", "reservations"),
+    ("/api/purchase-orders", "purchase_orders"),
+)
+
+
+def _classify_execution_operation(
+    resource: dict[str, Any], connector_key: str
+) -> str:
+    """Classify the abstract operation ('read','list','create','update','delete','compensate') fail-closed."""
+    res_name = str(resource.get("name") or "").strip().lower()
+    method = str(resource.get("method") or "GET").strip().upper()
+    path = str(resource.get("path") or "").strip().lower()
+    extra = resource.get("extra") if isinstance(resource.get("extra"), dict) else {}
+
+    if connector_key == "odoo-ims" and method == "POST" and (
+        path == "/jsonrpc" or path.endswith("/jsonrpc")
+    ):
+        odoo_method = str(extra.get("odoo_method") or "").strip().lower()
+        if odoo_method == "search_read":
+            return "list"
+        if odoo_method == "read":
+            return "read"
+        if odoo_method == "create":
+            return "create"
+        if odoo_method == "write":
+            return "update"
+        if odoo_method == "unlink":
+            return "delete"
+        raise RCHError(
+            status_code=403,
+            error_category="unsupported_capability",
+            code="capability_write_not_supported",
+            message=f"Unsupported or disallowed Odoo JSON-RPC method '{odoo_method or 'unknown'}'.",
+        )
+
+    if method == "GET":
+        if res_name.startswith("list_") or res_name.startswith("discover_"):
+            return "list"
+        return "read"
+    if method == "DELETE":
+        return "delete"
+    if method in ("PUT", "PATCH"):
+        return "update"
+    if method == "POST":
+        if res_name.startswith("compensate"):
+            return "compensate"
+        return "create"
+    raise RCHError(
+        status_code=403,
+        error_category="unsupported_capability",
+        code="capability_write_not_supported",
+        message=f"HTTP method '{method}' is not permitted for outbound execution.",
+    )
+
+
+def _infer_canonical_resource(
+    resource: dict[str, Any], adapter: ProviderAdapter
+) -> str | None:
+    if resource.get("canonical_resource"):
+        return str(resource["canonical_resource"]).strip().lower()
+    extra = resource.get("extra") if isinstance(resource.get("extra"), dict) else {}
+    odoo_model = str(extra.get("odoo_model") or "").strip().lower()
+    if odoo_model in _ODOO_MODEL_TO_RESOURCE:
+        return _ODOO_MODEL_TO_RESOURCE[odoo_model]
+
+    path = str(resource.get("path") or "").strip().lower()
+    for token, canon in _PATH_TOKEN_TO_RESOURCE:
+        if token in path:
+            return canon
+
+    res_name = str(resource.get("name") or "").strip().lower()
+    spec_names = [r.name for r in adapter.provider_metadata().resources]
+    for spec_name in spec_names:
+        singular = spec_name[:-1] if spec_name.endswith("s") else spec_name
+        if res_name == spec_name or res_name in (
+            f"list_{spec_name}",
+            f"get_{singular}",
+            f"create_{singular}",
+            f"update_{singular}",
+            f"delete_{singular}",
+            f"compensate_{singular}",
+        ):
+            return spec_name
+    return None
+
+
+def _enforce_execution_capabilities(
+    *,
+    conn: IntegrationConnection,
+    manifest: ConnectorManifest | None,
+    resource: dict[str, Any],
+) -> ProviderAdapter:
+    """Enforce fail-closed provider operation permissions before any outbound request."""
+    if manifest is None:
+        raise RCHError(
+            status_code=403,
+            error_category="unsupported_capability",
+            code="unknown_connector_capability_blocked",
+            message="Connection has no connector manifest; execution blocked fail-closed.",
+        )
+
+    connector_key = (manifest.connector_key or "").strip()
+    registered = get_provider_adapter(connector_key)
+    if registered is None:
+        raise RCHError(
+            status_code=403,
+            error_category="unsupported_capability",
+            code="unknown_connector_capability_blocked",
+            message=f"Unknown connector key '{connector_key}' is not registered as a supported adapter.",
+        )
+
+    adapter = registered
+    meta = adapter.provider_metadata()
+    operation = _classify_execution_operation(resource, meta.adapter_key)
+    canonical_resource = _infer_canonical_resource(resource, adapter)
+
+    is_mutation = operation in ("create", "update", "delete", "compensate")
+    if is_mutation:
+        if canonical_resource is None:
+            raise RCHError(
+                status_code=403,
+                error_category="unsupported_capability",
+                code="capability_write_not_supported",
+                message=(
+                    f"Mutation operation '{operation}' on '{resource.get('name')}' cannot be mapped "
+                    f"to an explicitly permitted resource on adapter '{meta.adapter_key}'."
+                ),
+            )
+        if meta.system_category == SystemCategory.GENERIC_REST:
+            rw_caps = manifest.read_write_capabilities or {}
+            cap_entry = rw_caps.get(canonical_resource)
+            cap_flag = "write" if operation in ("create", "update") else operation
+            if not isinstance(cap_entry, dict) or cap_entry.get(cap_flag) is not True:
+                raise RCHError(
+                    status_code=403,
+                    error_category="unsupported_capability",
+                    code="capability_write_not_supported",
+                    message=(
+                        f"Generic REST mutation '{operation}' on '{canonical_resource}' requires explicit "
+                        f"'{cap_flag}=true' permission in the connector manifest."
+                    ),
+                )
+        else:
+            try:
+                adapter.assert_operation_supported(canonical_resource, operation)
+            except RCHError as exc:
+                raise RCHError(
+                    status_code=403,
+                    error_category="unsupported_capability",
+                    code="capability_write_not_supported",
+                    message=exc.message,
+                    remediation=exc.remediation,
+                    details=exc.details,
+                ) from exc
+    elif canonical_resource is not None and meta.system_category != SystemCategory.GENERIC_REST:
+        adapter.assert_operation_supported(canonical_resource, operation)
+
+    # Also enforce manifest.read_write_capabilities when present for the resolved resource
+    rw_caps = manifest.read_write_capabilities or {}
+    if canonical_resource and canonical_resource in rw_caps:
+        cap_entry = rw_caps[canonical_resource] or {}
+        cap_flag = (
+            "read"
+            if operation in ("read", "list")
+            else ("write" if operation in ("create", "update") else operation)
+        )
+        if cap_entry.get(cap_flag) is False:
+            raise RCHError(
+                status_code=403,
+                error_category="unsupported_capability",
+                code="capability_write_not_supported" if is_mutation else "capability_read_not_supported",
+                message=f"Manifest disables '{cap_flag}' on resource '{canonical_resource}'.",
+            )
+
+    return adapter
+
+
 def execute_connection_request(
     db: Session,
     ctx: TenantContext,
@@ -514,11 +722,6 @@ def execute_connection_request(
     conn = _get_connection_or_404(db, ctx.organization_id, connection_id)
     defn = get_active_definition_or_400(db, ctx.organization_id, conn.id)
     manifest = db.get(ConnectorManifest, conn.connector_manifest_id)
-    adapter = (
-        resolve_adapter_for_connector_key(manifest.connector_key)
-        if manifest is not None
-        else resolve_adapter_for_connector_key("generic-rest")
-    )
 
     resource = next(
         (r for r in defn.resources if r.get("name") == payload.resource_name),
@@ -526,6 +729,8 @@ def execute_connection_request(
     )
     if resource is None:
         raise NotFoundError("ResourceDefinition", payload.resource_name)
+
+    adapter = _enforce_execution_capabilities(conn=conn, manifest=manifest, resource=resource)
 
     if auth_headers is None and auth_query_params is None:
         from app.modules.auth_manager.service import resolve_auth_material

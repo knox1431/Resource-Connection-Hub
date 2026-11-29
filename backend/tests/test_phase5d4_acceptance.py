@@ -71,6 +71,15 @@ def _add_member(org_id: uuid.UUID, role: MemberRole) -> dict[str, str]:
 
 
 def _sync(db, org_id: uuid.UUID, conn_id: uuid.UUID, res: str, etype: str, ext_id: str, dedup: str, payload: dict):
+    from tests.conftest import ensure_test_field_mapping
+
+    ensure_test_field_mapping(
+        db,
+        organization_id=org_id,
+        connection_id=conn_id,
+        external_resource=res,
+        canonical_entity_type=etype,
+    )
     ev, _ = enqueue_sync_event(
         db,
         organization_id=org_id,

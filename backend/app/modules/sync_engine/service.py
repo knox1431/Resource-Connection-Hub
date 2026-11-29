@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import random
 import uuid
 from dataclasses import dataclass
@@ -10,16 +11,18 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.crypto import decrypt_secret_dict, encrypt_secret_dict
 from app.core.database import utcnow
 from app.core.errors import NotFoundError, RCHError
 from app.core.messaging import publish_sync_message
-from app.core.security import TenantContext
+from app.core.security import MemberRole, TenantContext
 from app.core.telemetry import get_correlation_id
+from app.modules.audit.models import AuditEvent
 from app.modules.audit.service import record_audit_event
 from app.modules.canonical_model.models import (
     CANONICAL_SCHEMA_VERSION,
@@ -48,7 +51,7 @@ from app.modules.identity_resolution.service import (
     resolve_vendor_identity,
     sanitize_payload_summary,
 )
-from app.modules.integration_engine.models import IntegrationConnection
+from app.modules.integration_engine.models import IntegrationConnection, IntegrationDefinition
 from app.modules.integration_engine.schemas import ExecuteRequestInput
 from app.modules.integration_engine.service import execute_connection_request
 from app.modules.mapping_engine.models import FieldMapping
@@ -65,10 +68,19 @@ from app.modules.sync_engine.models import (
 from app.modules.sync_engine.schemas import (
     SyncCheckpointResponse,
     SyncEventResponse,
+    SyncMode,
     SyncRunResponse,
     TriggerSyncRequest,
     WebhookIngestResponse,
 )
+from app.modules.sync_engine.webhooks import (
+    enforce_webhook_rate_limit,
+    normalize_and_validate_webhook_events,
+    release_replay_token,
+    verify_provider_webhook,
+)
+
+logger = logging.getLogger("rch.sync_engine")
 
 RETRYABLE_ERROR_CATEGORIES = frozenset(
     {"rate_limited", "timeout", "upstream_server_error", "network_error", "transient_error"}
@@ -225,8 +237,21 @@ def enqueue_sync_event(
         max_attempts=max_attempts,
         correlation_id=corr,
     )
-    db.add(ev)
-    db.flush()
+    try:
+        with db.begin_nested():
+            db.add(ev)
+            db.flush()
+    except IntegrityError:
+        existing_concurrent = db.execute(
+            select(SyncEvent).where(
+                SyncEvent.organization_id == organization_id,
+                SyncEvent.connection_id == connection_id,
+                SyncEvent.dedup_key == dedup_key,
+            )
+        ).scalar_one_or_none()
+        if existing_concurrent is not None:
+            return existing_concurrent, True
+        raise
 
     outbox = OutboxEvent(
         organization_id=organization_id,
@@ -249,25 +274,47 @@ def enqueue_sync_event(
 
 
 def dispatch_pending_outbox(db: Session, *, limit: int = 50) -> int:
-    """Publish pending OutboxEvent rows to RabbitMQ with tenant headers & correlation IDs."""
-    rows = (
+    """Claim pending OutboxEvent rows with SKIP LOCKED, publish with confirms, then mark dispatched."""
+    claimed = (
         db.execute(
             select(OutboxEvent)
             .where(OutboxEvent.status == "pending")
             .order_by(OutboxEvent.created_at.asc())
             .limit(limit)
+            .with_for_update(skip_locked=True)
         )
         .scalars()
         .all()
     )
-    published = 0
-    for row in rows:
+    if not claimed:
+        return 0
+
+    claimed_items: list[tuple[uuid.UUID, dict[str, Any], str, str, int]] = []
+    for row in claimed:
+        row.status = "dispatching"
         row.publish_attempts += 1
+        claimed_items.append(
+            (
+                row.id,
+                dict(row.payload),
+                row.correlation_id,
+                str(row.organization_id),
+                row.publish_attempts,
+            )
+        )
+    # Release DB row locks before RabbitMQ network I/O
+    db.commit()
+
+    published = 0
+    for row_id, payload, corr_id, org_id, attempts in claimed_items:
+        row = db.get(OutboxEvent, row_id)
+        if row is None:
+            continue
         try:
             publish_sync_message(
-                row.payload,
-                correlation_id=row.correlation_id,
-                organization_id=str(row.organization_id),
+                payload,
+                correlation_id=corr_id,
+                organization_id=org_id,
             )
             row.status = "published"
             row.published_at = utcnow()
@@ -275,8 +322,7 @@ def dispatch_pending_outbox(db: Session, *, limit: int = 50) -> int:
             published += 1
         except Exception as exc:
             row.last_error = str(exc)
-            if row.publish_attempts >= 5:
-                row.status = "failed"
+            row.status = "failed" if attempts >= 5 else "pending"
     db.commit()
     return published
 
@@ -307,6 +353,10 @@ def _norm_eval_val(val: Any) -> Any:
     if isinstance(val, Decimal):
         return float(val)
     return val
+
+
+def _decimal_or_default(value: Any, default: Decimal) -> Decimal:
+    return Decimal(str(value)) if value is not None else default
 
 
 def _apply_owned_fields(
@@ -573,7 +623,7 @@ def _upsert_canonical_from_mapped(
                 description=canonical_data.get("description"),
                 product_type=canonical_data.get("product_type"),
                 uom=canonical_data.get("uom"),
-                unit_cost=Decimal(str(canonical_data.get("unit_cost", 0))),
+                unit_cost=_decimal_or_default(canonical_data.get("unit_cost"), Decimal("0")),
                 sales_price=Decimal(str(sales_p)) if sales_p is not None else None,
                 currency=canonical_data.get("currency") or "USD",
                 status=canonical_data.get("status") or "active",
@@ -762,18 +812,30 @@ def _upsert_canonical_from_mapped(
             db.add(loc)
             db.flush()
 
-        bal = db.execute(
-            select(InventoryBalance).where(
+        on_hand = _decimal_or_default(canonical_data.get("on_hand_qty"), Decimal("0"))
+        reserved = _decimal_or_default(canonical_data.get("reserved_qty"), Decimal("0"))
+        avail = _decimal_or_default(canonical_data.get("available_qty"), on_hand - reserved)
+        if on_hand < 0 or reserved < 0 or avail < 0:
+            raise RCHError(
+                status_code=422,
+                error_category="validation_error",
+                code="negative_inventory_quantity",
+                message="Inventory quantities (on_hand_qty, reserved_qty, available_qty) must be non-negative.",
+            )
+
+        bal_stmt = (
+            select(InventoryBalance)
+            .where(
                 InventoryBalance.organization_id == org_id,
                 InventoryBalance.product_id == prod.id,
                 InventoryBalance.location_id == loc.id,
             )
-        ).scalar_one_or_none()
-        on_hand = Decimal(str(canonical_data.get("on_hand_qty", 0)))
-        reserved = Decimal(str(canonical_data.get("reserved_qty", 0)))
-        avail = Decimal(str(canonical_data.get("available_qty", on_hand - reserved)))
+            .with_for_update()
+        )
+        bal = db.execute(bal_stmt).scalar_one_or_none()
+        created = False
         if bal is None:
-            bal = InventoryBalance(
+            candidate = InventoryBalance(
                 organization_id=org_id,
                 product_id=prod.id,
                 location_id=loc.id,
@@ -787,9 +849,18 @@ def _upsert_canonical_from_mapped(
                 extensions=extensions,
                 unknown_fields=unknown_fields,
             )
-            db.add(bal)
-            db.flush()
-        else:
+            try:
+                with db.begin_nested():
+                    db.add(candidate)
+                    db.flush()
+                bal = candidate
+                created = True
+            except IntegrityError:
+                bal = db.execute(bal_stmt).scalar_one_or_none()
+                if bal is None:
+                    raise
+
+        if not created:
             applied = _apply_owned_fields(
                 db,
                 org_id=org_id,
@@ -861,7 +932,7 @@ def _upsert_canonical_from_mapped(
                 organization_id=org_id,
                 order_number=order_num,
                 status=str(canonical_data.get("status") or "confirmed"),
-                total_amount=Decimal(str(canonical_data.get("total_amount", 0))),
+                total_amount=_decimal_or_default(canonical_data.get("total_amount"), Decimal("0")),
                 currency=str(canonical_data.get("currency") or "USD"),
                 schema_version=CANONICAL_SCHEMA_VERSION,
                 provenance=provenance,
@@ -1099,8 +1170,8 @@ def _upsert_canonical_from_mapped(
             else:
                 unresolved_pol["unresolved_product_sku"] = str(sku)
 
-        qty = Decimal(str(canonical_data.get("quantity", 0)))
-        u_price = Decimal(str(canonical_data.get("unit_price", 0)))
+        qty = _decimal_or_default(canonical_data.get("quantity"), Decimal("0"))
+        u_price = _decimal_or_default(canonical_data.get("unit_price"), Decimal("0"))
         l_total = (
             Decimal(str(canonical_data["line_total"]))
             if canonical_data.get("line_total") is not None
@@ -1299,7 +1370,7 @@ def _upsert_canonical_from_mapped(
             else:
                 unresolved_grl["unresolved_product_sku"] = str(sku)
 
-        rec_qty = Decimal(str(canonical_data.get("received_quantity", 0)))
+        rec_qty = _decimal_or_default(canonical_data.get("received_quantity"), Decimal("0"))
         acc_qty = (
             Decimal(str(canonical_data["accepted_quantity"]))
             if canonical_data.get("accepted_quantity") is not None
@@ -1392,6 +1463,63 @@ def _upsert_canonical_from_mapped(
     return _UpsertResult(entity_id=entity_id)
 
 
+def _reconcile_sync_run(
+    db: Session,
+    *,
+    organization_id: uuid.UUID,
+    sync_run_id: uuid.UUID | None,
+) -> None:
+    """Atomically recalculate parent SyncRun counters and terminal status from actual SyncEvents."""
+    if sync_run_id is None:
+        return
+    run = db.execute(
+        select(SyncRun)
+        .where(
+            SyncRun.id == sync_run_id,
+            SyncRun.organization_id == organization_id,
+        )
+        .with_for_update()
+    ).scalar_one_or_none()
+    if run is None:
+        return
+
+    run_events = (
+        db.execute(
+            select(SyncEvent).where(
+                SyncEvent.sync_run_id == run.id,
+                SyncEvent.organization_id == organization_id,
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if not run_events:
+        return
+
+    processed_count = sum(1 for e in run_events if e.status in ("processed", "loop_prevented"))
+    dlq_count = sum(1 for e in run_events if e.status == "dead_lettered")
+    awaiting_review_count = sum(1 for e in run_events if e.status == "awaiting_review")
+    non_terminal_count = sum(1 for e in run_events if e.status in ("pending", "processing", "retrying"))
+
+    run.events_processed = processed_count
+    run.events_dead_lettered = dlq_count
+    run.events_failed = dlq_count
+
+    if non_terminal_count == 0:
+        if dlq_count > 0 and (processed_count > 0 or awaiting_review_count > 0):
+            run.status = "partial_failure"
+        elif dlq_count > 0:
+            run.status = "failed"
+        else:
+            run.status = "completed"
+        if run.completed_at is None:
+            run.completed_at = utcnow()
+    else:
+        if run.status in ("completed", "partial_failure", "failed"):
+            run.status = "queued"
+            run.completed_at = None
+
+
 def process_sync_event(
     db: Session,
     *,
@@ -1401,35 +1529,45 @@ def process_sync_event(
     simulate_retryable_error: str | None = None,
     retry_after_seconds: int | None = None,
 ) -> SyncEventResponse:
-    """Unified idempotent event processor with loop prevention, backoff/Retry-After, and DLQ."""
+    """Unified idempotent event processor with row locking, loop prevention, backoff/Retry-After, and DLQ."""
     event = db.execute(
-        select(SyncEvent).where(
+        select(SyncEvent)
+        .where(
             SyncEvent.id == sync_event_id,
             SyncEvent.organization_id == organization_id,
         )
+        .with_for_update()
     ).scalar_one_or_none()
     if event is None:
         raise NotFoundError("SyncEvent", sync_event_id)
 
     if event.status in ("processed", "loop_prevented", "awaiting_review"):
+        sync_run_id = event.sync_run_id
+        db.commit()
+        if sync_run_id is not None:
+            _reconcile_sync_run(db, organization_id=organization_id, sync_run_id=sync_run_id)
+            db.commit()
         return _event_to_resp(event)
 
     # 1. Sync loop prevention (echo marker or identical hash already synced)
     if event.payload.get("_rch_origin") is True:
         event.status = "loop_prevented"
         event.processed_at = utcnow()
+        sync_run_id = event.sync_run_id
         record_audit_event(
             db,
             organization_id=organization_id,
             actor_user_id=actor_user_id,
             connection_id=event.connection_id,
-            sync_run_id=event.sync_run_id,
+            sync_run_id=sync_run_id,
             event_id=event.id,
             correlation_id=event.correlation_id,
             operation="sync.event.loop_prevented",
             result="success",
             message="Skipped self-originated sync event to prevent sync loop.",
         )
+        db.commit()
+        _reconcile_sync_run(db, organization_id=organization_id, sync_run_id=sync_run_id)
         db.commit()
         return _event_to_resp(event)
 
@@ -1444,18 +1582,21 @@ def process_sync_event(
     if existing_link is not None and existing_link.last_synced_hash == event.payload_hash:
         event.status = "loop_prevented"
         event.processed_at = utcnow()
+        sync_run_id = event.sync_run_id
         record_audit_event(
             db,
             organization_id=organization_id,
             actor_user_id=actor_user_id,
             connection_id=event.connection_id,
-            sync_run_id=event.sync_run_id,
+            sync_run_id=sync_run_id,
             event_id=event.id,
             correlation_id=event.correlation_id,
             operation="sync.event.loop_prevented",
             result="success",
             message="Payload hash identical to last synced state; skipped echo update.",
         )
+        db.commit()
+        _reconcile_sync_run(db, organization_id=organization_id, sync_run_id=sync_run_id)
         db.commit()
         return _event_to_resp(event)
 
@@ -1484,20 +1625,39 @@ def process_sync_event(
             )
         ).scalar_one_or_none()
 
-        if mapping is not None:
-            mapped = execute_mapping_rules(event.canonical_entity_type, mapping.rules, event.payload)
-            if not mapped.valid:
-                raise RCHError(
-                    status_code=422,
-                    error_category="validation_error",
-                    code="sync_mapping_validation_failed",
-                    message="; ".join(mapped.errors),
-                )
-            canonical_data = mapped.canonical_output
-            unknown_fields = mapped.unknown_fields
-        else:
-            canonical_data = dict(event.payload)
-            unknown_fields = {}
+        if mapping is None:
+            raise RCHError(
+                status_code=422,
+                error_category="validation_error",
+                code="sync_mapping_required",
+                message=(
+                    f"No active field mapping configured for connection '{event.connection_id}' "
+                    f"({event.external_resource} -> {event.canonical_entity_type})."
+                ),
+                details={
+                    "connection_id": str(event.connection_id),
+                    "external_resource": event.external_resource,
+                    "canonical_entity_type": event.canonical_entity_type,
+                    "sync_event_id": str(event.id),
+                },
+            )
+
+        mapped = execute_mapping_rules(event.canonical_entity_type, mapping.rules, event.payload)
+        if not mapped.valid:
+            raise RCHError(
+                status_code=422,
+                error_category="validation_error",
+                code="sync_mapping_validation_failed",
+                message="; ".join(mapped.errors),
+                details={
+                    "connection_id": str(event.connection_id),
+                    "external_resource": event.external_resource,
+                    "canonical_entity_type": event.canonical_entity_type,
+                    "sync_event_id": str(event.id),
+                },
+            )
+        canonical_data = mapped.canonical_output
+        unknown_fields = mapped.unknown_fields
 
         # Idempotency check before canonical write
         idem_scope = f"sync:{event.connection_id}:{event.external_resource}"
@@ -1575,6 +1735,9 @@ def process_sync_event(
                     "ambiguity_id": str(res_meta.ambiguity_id) if res_meta and res_meta.ambiguity_id else None,
                 },
             )
+            sync_run_id = event.sync_run_id
+            db.commit()
+            _reconcile_sync_run(db, organization_id=organization_id, sync_run_id=sync_run_id)
             db.commit()
             db.refresh(event)
             return _event_to_resp(event)
@@ -1598,6 +1761,9 @@ def process_sync_event(
             message=f"Processed sync event for {event.external_resource}:{event.external_record_id}.",
             details={"attempt": event.attempt_count, "source_mode": event.source_mode},
         )
+        sync_run_id = event.sync_run_id
+        db.commit()
+        _reconcile_sync_run(db, organization_id=organization_id, sync_run_id=sync_run_id)
         db.commit()
         db.refresh(event)
         return _event_to_resp(event)
@@ -1637,11 +1803,17 @@ def process_sync_event(
             error_category=err_cat,
             message=f"Sync event transitioned to '{event.status}': {err_msg}",
             details={
+                "error_code": exc.code if isinstance(exc, RCHError) else None,
+                "external_resource": event.external_resource,
+                "canonical_entity_type": event.canonical_entity_type,
                 "attempt": event.attempt_count,
                 "max_attempts": event.max_attempts,
                 "next_retry_at": event.next_retry_at.isoformat() if event.next_retry_at else None,
             },
         )
+        sync_run_id = event.sync_run_id
+        db.commit()
+        _reconcile_sync_run(db, organization_id=organization_id, sync_run_id=sync_run_id)
         db.commit()
         db.refresh(event)
         return _event_to_resp(event)
@@ -1653,16 +1825,53 @@ def ingest_webhook(
     connection_id: uuid.UUID,
     raw_body: bytes,
     headers: dict[str, str],
+    http_method: str = "POST",
+    request_uri: str = "",
+    client_ip: str = "unknown",
 ) -> WebhookIngestResponse:
-    """Verify webhook signature (when manifest declares support) and converge onto SyncEvent pipeline."""
+    """Authenticate provider webhook, validate/normalize payload, and persist SyncEvent + OutboxEvent."""
+    corr = get_correlation_id()
     conn = db.get(IntegrationConnection, connection_id)
     if conn is None:
         raise NotFoundError("IntegrationConnection", connection_id)
+
+    if conn.status != "active":
+        record_audit_event(
+            db,
+            organization_id=conn.organization_id,
+            connection_id=conn.id,
+            correlation_id=corr,
+            operation="sync.webhook.rejected",
+            result="failure",
+            error_category="authorization_error",
+            message=f"Rejected webhook for inactive connection (status='{conn.status}').",
+            details={"code": "inactive_connection", "status": conn.status},
+        )
+        db.commit()
+        raise RCHError(
+            status_code=403,
+            error_category="authorization_error",
+            code="inactive_connection",
+            message=f"Connection is not active (status='{conn.status}').",
+        )
+
     manifest = db.get(ConnectorManifest, conn.connector_manifest_id)
     assert manifest is not None
 
     wh_caps = manifest.webhook_capabilities or {}
     if not wh_caps.get("supported", False):
+        record_audit_event(
+            db,
+            organization_id=conn.organization_id,
+            connection_id=conn.id,
+            correlation_id=corr,
+            operation="sync.webhook.rejected",
+            result="failure",
+            error_category="validation_error",
+            message="Rejected webhook: provider manifest does not support webhooks.",
+            details={"code": "webhooks_not_supported"},
+        )
+        db.commit()
         raise RCHError(
             status_code=400,
             error_category="validation_error",
@@ -1670,116 +1879,176 @@ def ingest_webhook(
             message="Connector manifest declares that webhooks are not supported for this connection.",
         )
 
-    # Signature verification when supported
-    if wh_caps.get("signature_verification", False):
-        sig_header_name = str(wh_caps.get("signature_header") or "X-Signature").lower()
-        lowered_headers = {k.lower(): v for k, v in headers.items()}
-        provided_sig = lowered_headers.get(sig_header_name, "")
-        enc_secret = (conn.extra_config or {}).get("webhook_secret_encrypted")
-        if not enc_secret:
-            raise RCHError(
-                status_code=400,
-                error_category="configuration_error",
-                code="webhook_secret_not_configured",
-                message="Webhook signature verification is required but no webhook secret is configured.",
-            )
-        secret_dict = decrypt_secret_dict(
-            enc_secret, key_version=(conn.extra_config or {}).get("webhook_secret_key_version")
-        )
-        expected_hex = hmac.new(
-            secret_dict["webhook_secret"].encode("utf-8"), raw_body, hashlib.sha256
-        ).hexdigest()
-        provided_clean = provided_sig.removeprefix("sha256=").strip()
-        if not hmac.compare_digest(provided_clean, expected_hex):
-            record_audit_event(
-                db,
-                organization_id=conn.organization_id,
-                connection_id=conn.id,
-                operation="sync.webhook.verify",
-                result="failure",
-                error_category="authentication_error",
-                message="Webhook HMAC signature verification failed.",
-            )
-            db.commit()
-            raise RCHError(
-                status_code=401,
-                error_category="authentication_error",
-                code="invalid_webhook_signature",
-                message="Webhook signature verification failed.",
-            )
-
+    replay_token: str | None = None
     try:
-        body = json.loads(raw_body.decode("utf-8"))
-    except Exception as exc:
-        raise RCHError(
-            status_code=400,
-            error_category="malformed_response",
-            code="invalid_webhook_json",
-            message="Webhook payload is not valid JSON.",
-        ) from exc
-
-    if not isinstance(body, dict):
-        raise RCHError(
-            status_code=400,
-            error_category="validation_error",
-            code="invalid_webhook_payload",
-            message="Webhook payload must be a JSON object.",
+        enforce_webhook_rate_limit(connection_id=conn.id, client_ip=client_ip)
+        try:
+            replay_token = verify_provider_webhook(
+                db,
+                conn=conn,
+                manifest=manifest,
+                raw_body=raw_body,
+                headers=headers,
+                http_method=http_method,
+                request_uri=request_uri,
+            )
+        except RCHError as verify_exc:
+            if verify_exc.code != "webhook_replay_detected":
+                raise
+            # Signature & timestamp already passed; check if all events were already durably persisted.
+            # If so, treat a same-(ts, sig) retry (e.g. lost HTTP ack) as an idempotent duplicate.
+            normalized_events = normalize_and_validate_webhook_events(
+                conn=conn,
+                manifest=manifest,
+                raw_body=raw_body,
+            )
+            dedup_keys = [f"wh:{item.delivery_id}" for item in normalized_events]
+            existing_rows = (
+                db.execute(
+                    select(SyncEvent).where(
+                        SyncEvent.organization_id == conn.organization_id,
+                        SyncEvent.connection_id == conn.id,
+                        SyncEvent.dedup_key.in_(dedup_keys),
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            existing_by_key = {row.dedup_key: row for row in existing_rows}
+            if len(existing_by_key) == len(set(dedup_keys)) and existing_rows:
+                first_existing = existing_by_key[dedup_keys[0]]
+                record_audit_event(
+                    db,
+                    organization_id=conn.organization_id,
+                    connection_id=conn.id,
+                    event_id=first_existing.id,
+                    correlation_id=corr,
+                    operation="sync.webhook.deduplicated",
+                    result="success",
+                    message=f"Deduplicated repeat same-signature webhook delivery ({len(existing_rows)} event(s)).",
+                )
+                db.commit()
+                return WebhookIngestResponse(
+                    accepted=True,
+                    deduplicated=True,
+                    event_id=first_existing.id,
+                    status=first_existing.status,
+                    events_enqueued=0,
+                    event_ids=[existing_by_key[k].id for k in dedup_keys],
+                    correlation_id=corr,
+                )
+            raise
+        normalized_events = normalize_and_validate_webhook_events(
+            conn=conn,
+            manifest=manifest,
+            raw_body=raw_body,
         )
-
-    delivery_id = str(
-        body.get("event_id")
-        or body.get("delivery_id")
-        or _payload_hash(body)
-    )
-    external_resource = str(body.get("resource") or "customers")
-    canonical_entity_type = str(body.get("canonical_entity_type") or "customer")
-    record_payload = body.get("data") if isinstance(body.get("data"), dict) else body
-    ext_record_id = str(record_payload.get("ext_id") or record_payload.get("id") or delivery_id)
-
-    corr = get_correlation_id()
-    ev, is_dup = enqueue_sync_event(
-        db,
-        organization_id=conn.organization_id,
-        connection_id=conn.id,
-        sync_run_id=None,
-        source_mode="webhook",
-        external_resource=external_resource,
-        canonical_entity_type=canonical_entity_type,
-        external_record_id=ext_record_id,
-        dedup_key=f"wh:{delivery_id}",
-        payload=record_payload,
-        correlation_id=corr,
-    )
-    db.commit()
-
-    if is_dup:
+    except RCHError as exc:
+        release_replay_token(connection_id=conn.id, replay_token=replay_token)
         record_audit_event(
             db,
             organization_id=conn.organization_id,
             connection_id=conn.id,
-            event_id=ev.id,
             correlation_id=corr,
-            operation="sync.webhook.deduplicated",
-            result="success",
-            message=f"Deduplicated repeat webhook delivery '{delivery_id}'.",
+            operation="sync.webhook.rejected",
+            result="failure",
+            error_category=exc.error_category,
+            message=exc.message,
+            details={"code": exc.code},
         )
         db.commit()
+        raise
+
+    try:
+        persisted_events: list[SyncEvent] = []
+        all_duplicated = True
+        for item in normalized_events:
+            ev, is_dup = enqueue_sync_event(
+                db,
+                organization_id=conn.organization_id,
+                connection_id=conn.id,
+                sync_run_id=None,
+                source_mode="webhook",
+                external_resource=item.external_resource,
+                canonical_entity_type=item.canonical_entity_type,
+                external_record_id=item.external_record_id,
+                dedup_key=f"wh:{item.delivery_id}",
+                payload=item.payload,
+                correlation_id=corr,
+            )
+            persisted_events.append(ev)
+            if not is_dup:
+                all_duplicated = False
+
+        extra = dict(conn.extra_config or {})
+        extra["last_webhook_received_at"] = utcnow().isoformat()
+        conn.extra_config = extra
+
+        first_ev = persisted_events[0]
+        if all_duplicated:
+            record_audit_event(
+                db,
+                organization_id=conn.organization_id,
+                connection_id=conn.id,
+                event_id=first_ev.id,
+                correlation_id=corr,
+                operation="sync.webhook.deduplicated",
+                result="success",
+                message=f"Deduplicated repeat webhook delivery ({len(persisted_events)} event(s)).",
+            )
+            db.commit()
+            return WebhookIngestResponse(
+                accepted=True,
+                deduplicated=True,
+                event_id=first_ev.id,
+                status=first_ev.status,
+                events_enqueued=0,
+                event_ids=[e.id for e in persisted_events],
+                correlation_id=corr,
+            )
+
+        record_audit_event(
+            db,
+            organization_id=conn.organization_id,
+            connection_id=conn.id,
+            event_id=first_ev.id,
+            correlation_id=corr,
+            operation="sync.webhook.accepted",
+            result="success",
+            message=f"Accepted and persisted {len(persisted_events)} webhook event(s).",
+            details={"count": len(persisted_events), "provider": manifest.connector_key},
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        release_replay_token(connection_id=conn.id, replay_token=replay_token)
+        raise
+
+    # Dispatch outbox to RabbitMQ (production durable worker path)
+    dispatch_pending_outbox(db, limit=max(10, len(persisted_events)))
+    settings = get_settings()
+    if settings.rch_sync_inline_in_tests and (settings.rch_env or "").strip().lower() == "test":
+        for ev in persisted_events:
+            first_ev_res = process_sync_event(
+                db, organization_id=conn.organization_id, sync_event_id=ev.id
+            )
         return WebhookIngestResponse(
             accepted=True,
-            deduplicated=True,
-            event_id=ev.id,
-            status=ev.status,
+            deduplicated=False,
+            event_id=first_ev.id,
+            status=first_ev_res.status,
+            events_enqueued=len(persisted_events),
+            event_ids=[e.id for e in persisted_events],
             correlation_id=corr,
         )
 
-    # Dispatch outbox to RabbitMQ and process
-    dispatch_pending_outbox(db, limit=10)
-    processed = process_sync_event(db, organization_id=conn.organization_id, sync_event_id=ev.id)
     return WebhookIngestResponse(
         accepted=True,
         deduplicated=False,
-        event_id=ev.id,
-        status=processed.status,
+        event_id=first_ev.id,
+        status=first_ev.status,
+        events_enqueued=len(persisted_events),
+        event_ids=[e.id for e in persisted_events],
         correlation_id=corr,
     )
 
@@ -1822,6 +2091,25 @@ def trigger_sync_run(
     db.flush()
 
     try:
+        active_def = db.execute(
+            select(IntegrationDefinition).where(
+                IntegrationDefinition.connection_id == conn.id,
+                IntegrationDefinition.organization_id == ctx.organization_id,
+                IntegrationDefinition.status == "active",
+            )
+        ).scalar_one_or_none()
+        if active_def is not None:
+            target_res = next(
+                (r for r in (active_def.resources or []) if r.get("name") == payload.resource_operation_name),
+                None,
+            )
+            if target_res is not None and not _is_safe_poll_resource(target_res):
+                raise RCHError(
+                    status_code=403,
+                    error_category="unsupported_capability",
+                    code="sync_write_operation_forbidden",
+                    message=f"Sync runs may only execute safe read/list operations, not '{payload.resource_operation_name}'.",
+                )
         query_params = {"cursor": cursor_before} if cursor_before else {}
         exec_res = execute_connection_request(
             db,
@@ -1881,42 +2169,48 @@ def trigger_sync_run(
             )
             db.add(checkpoint)
         else:
-            checkpoint.cursor_value = (
-                str(next_cursor) if next_cursor is not None else str(len(items))
-            )
+            if next_cursor is not None:
+                checkpoint.cursor_value = str(next_cursor)
+            elif items:
+                checkpoint.cursor_value = str(len(items))
+            elif checkpoint.cursor_value is None:
+                checkpoint.cursor_value = "0"
             checkpoint.last_polled_at = now
             checkpoint.next_poll_at = now + timedelta(seconds=checkpoint.poll_interval_seconds)
 
         run.cursor_after = checkpoint.cursor_value
         db.commit()
 
-        dispatch_pending_outbox(db, limit=100)
-
         if payload.process_immediately:
+            # Mark outbox rows for inline-processed events so worker does not race
+            if event_ids:
+                db.execute(
+                    update(OutboxEvent)
+                    .where(
+                        OutboxEvent.aggregate_id.in_(event_ids),
+                        OutboxEvent.status == "pending",
+                    )
+                    .values(status="published", published_at=utcnow())
+                )
+                db.commit()
             for ev_id in event_ids:
-                res = process_sync_event(
+                process_sync_event(
                     db,
                     organization_id=ctx.organization_id,
                     sync_event_id=ev_id,
                     actor_user_id=ctx.user_id,
                 )
-                if res.status in ("processed", "loop_prevented"):
-                    run.events_processed += 1
-                elif res.status == "awaiting_review":
-                    pass
-                elif res.status == "dead_lettered":
-                    run.events_dead_lettered += 1
-                    run.events_failed += 1
-                else:
-                    run.events_failed += 1
-
-        run.status = (
-            "partial_failure"
-            if (run.events_failed > 0 and run.events_processed > 0)
-            else ("failed" if run.events_failed > 0 else "completed")
-        )
-        run.completed_at = utcnow()
-        db.commit()
+            if not event_ids:
+                run.status = "completed"
+                run.completed_at = utcnow()
+                db.commit()
+        else:
+            run.status = "queued" if event_ids else "completed"
+            if not event_ids:
+                run.completed_at = utcnow()
+            db.commit()
+            if event_ids:
+                dispatch_pending_outbox(db, limit=100)
         db.refresh(run)
         return _run_to_resp(run)
     except Exception as exc:
@@ -1936,13 +2230,17 @@ def replay_sync_event(
     process_immediately: bool = True,
 ) -> SyncEventResponse:
     event = db.execute(
-        select(SyncEvent).where(
+        select(SyncEvent)
+        .where(
             SyncEvent.id == event_id,
             SyncEvent.organization_id == ctx.organization_id,
         )
+        .with_for_update()
     ).scalar_one_or_none()
     if event is None:
         raise NotFoundError("SyncEvent", event_id)
+    if event.status in ("processed", "loop_prevented"):
+        return _event_to_resp(event)
 
     event.status = "pending"
     event.attempt_count = 0
@@ -1980,14 +2278,23 @@ def replay_sync_event(
         message=f"Operator replayed sync event (replay #{event.replay_count}).",
     )
     db.commit()
-    dispatch_pending_outbox(db, limit=10)
     if process_immediately:
+        db.execute(
+            update(OutboxEvent)
+            .where(
+                OutboxEvent.aggregate_id == event.id,
+                OutboxEvent.status == "pending",
+            )
+            .values(status="published", published_at=utcnow())
+        )
+        db.commit()
         return process_sync_event(
             db,
             organization_id=ctx.organization_id,
             sync_event_id=event.id,
             actor_user_id=ctx.user_id,
         )
+    dispatch_pending_outbox(db, limit=10)
     db.refresh(event)
     return _event_to_resp(event)
 
@@ -2051,3 +2358,608 @@ def list_checkpoints(db: Session, ctx: TenantContext) -> list[SyncCheckpointResp
         )
         for r in rows
     ]
+
+
+_MUTATION_OP_PREFIXES = (
+    "create_",
+    "update_",
+    "write_",
+    "delete_",
+    "unlink_",
+    "post_",
+    "put_",
+    "patch_",
+    "get_",
+)
+
+
+def _is_safe_poll_resource(res: dict[str, Any]) -> bool:
+    """Allow safe GET list operations and explicitly safe Odoo JSON-RPC search_read list operations."""
+    name = str(res.get("name") or "").strip().lower()
+    if not name or name.startswith(_MUTATION_OP_PREFIXES):
+        return False
+
+    method = str(res.get("method") or "GET").upper()
+    if method == "GET":
+        return True
+
+    if method == "POST":
+        path = str(res.get("path") or "").strip().lower()
+        extra = res.get("extra") if isinstance(res.get("extra"), dict) else {}
+        return (
+            name.startswith("list_")
+            and (path == "/jsonrpc" or path.endswith("/jsonrpc"))
+            and extra.get("odoo_method") == "search_read"
+            and bool(extra.get("odoo_model"))
+        )
+
+    return False
+
+
+def _resolve_poll_operation_name(
+    resources: list[dict[str, Any]] | None, external_resource: str
+) -> str | None:
+    """Find the safe read/list operation name in an IntegrationDefinition for the checkpoint resource."""
+    if not resources:
+        return None
+    target = external_resource.strip().lower()
+    list_name = f"list_{target}"
+    # 1. Exact match on list_<resource>
+    for res in resources:
+        if not isinstance(res, dict) or not _is_safe_poll_resource(res):
+            continue
+        name = str(res.get("name") or "")
+        if name.lower() == list_name:
+            return name
+    # 2. Exact match on <resource>
+    for res in resources:
+        if not isinstance(res, dict) or not _is_safe_poll_resource(res):
+            continue
+        name = str(res.get("name") or "")
+        if name.lower() == target:
+            return name
+    # 3. Safe resource whose path or name references the resource
+    for res in resources:
+        if not isinstance(res, dict) or not _is_safe_poll_resource(res):
+            continue
+        name = str(res.get("name") or "")
+        path = str(res.get("path") or "").lower()
+        if f"/{target}" in path or target in name.lower():
+            return name
+    return None
+
+
+def recover_stuck_jobs(
+    db: Session,
+    *,
+    stale_event_timeout_seconds: int | None = None,
+    stale_run_timeout_seconds: int | None = None,
+    limit: int = 50,
+) -> dict[str, int]:
+    """Safely recover abandoned processing SyncEvents and stale running SyncRuns."""
+    settings = get_settings()
+    event_timeout = (
+        stale_event_timeout_seconds
+        if stale_event_timeout_seconds is not None
+        else settings.rch_stale_event_timeout_seconds
+    )
+    run_timeout = (
+        stale_run_timeout_seconds
+        if stale_run_timeout_seconds is not None
+        else settings.rch_stale_run_timeout_seconds
+    )
+    now = utcnow()
+    event_cutoff = now - timedelta(seconds=event_timeout)
+    run_cutoff = now - timedelta(seconds=run_timeout)
+
+    events_recovered = 0
+    events_dead_lettered = 0
+    runs_recovered = 0
+
+    stale_events = (
+        db.execute(
+            select(SyncEvent)
+            .where(
+                SyncEvent.status == "processing",
+                SyncEvent.updated_at <= event_cutoff,
+            )
+            .order_by(SyncEvent.updated_at.asc())
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        )
+        .scalars()
+        .all()
+    )
+
+    for ev in stale_events:
+        if ev.attempt_count < ev.max_attempts:
+            backoff = compute_backoff_seconds(ev.attempt_count)
+            ev.status = "retrying"
+            ev.next_retry_at = now + timedelta(seconds=backoff)
+            ev.last_error_category = "stale_processing_timeout"
+            ev.last_error_message = (
+                f"Recovered stale processing event after {event_timeout}s timeout."
+            )
+            events_recovered += 1
+        else:
+            ev.status = "dead_lettered"
+            ev.next_retry_at = None
+            ev.last_error_category = "stale_processing_timeout"
+            ev.last_error_message = (
+                f"Dead-lettered stale processing event after exhausting max_attempts ({ev.max_attempts})."
+            )
+            events_dead_lettered += 1
+
+        record_audit_event(
+            db,
+            organization_id=ev.organization_id,
+            actor_user_id=None,
+            connection_id=ev.connection_id,
+            sync_run_id=ev.sync_run_id,
+            event_id=ev.id,
+            correlation_id=ev.correlation_id,
+            operation="sync.event.recover",
+            result="success",
+            error_category="stale_processing_timeout",
+            message=f"Recovered stale SyncEvent into '{ev.status}'.",
+            details={
+                "previous_status": "processing",
+                "new_status": ev.status,
+                "attempt_count": ev.attempt_count,
+                "max_attempts": ev.max_attempts,
+                "timeout_seconds": event_timeout,
+            },
+        )
+
+    stale_runs = (
+        db.execute(
+            select(SyncRun)
+            .where(
+                SyncRun.status.in_(("running", "queued")),
+                SyncRun.updated_at <= run_cutoff,
+            )
+            .order_by(SyncRun.updated_at.asc())
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        )
+        .scalars()
+        .all()
+    )
+
+    for run in stale_runs:
+        prev_status = run.status
+        run_events = (
+            db.execute(
+                select(SyncEvent).where(
+                    SyncEvent.sync_run_id == run.id,
+                    SyncEvent.organization_id == run.organization_id,
+                )
+            )
+            .scalars()
+            .all()
+        )
+        active_count = sum(1 for e in run_events if e.status in ("pending", "retrying", "processing"))
+        processed_count = sum(1 for e in run_events if e.status in ("processed", "loop_prevented"))
+        dlq_count = sum(1 for e in run_events if e.status == "dead_lettered")
+        awaiting_review_count = sum(1 for e in run_events if e.status == "awaiting_review")
+
+        # Preserve active queued runs that still have non-terminal events
+        if prev_status == "queued" and active_count > 0:
+            continue
+
+        if active_count > 0:
+            run.status = "queued"
+            run.error_message = (
+                f"Recovered stale running SyncRun after {run_timeout}s; remaining events queued."
+            )
+        else:
+            run.events_processed = processed_count
+            run.events_dead_lettered = dlq_count
+            run.events_failed = dlq_count
+            run.completed_at = now
+            if dlq_count > 0 and (processed_count > 0 or awaiting_review_count > 0):
+                run.status = "partial_failure"
+            elif dlq_count > 0 or run.events_failed > 0 or not run_events:
+                run.status = "failed"
+                if not run.error_message:
+                    run.error_message = (
+                        f"Recovered stale {prev_status} SyncRun after {run_timeout}s timeout."
+                    )
+            else:
+                run.status = "completed"
+
+        runs_recovered += 1
+        record_audit_event(
+            db,
+            organization_id=run.organization_id,
+            actor_user_id=None,
+            connection_id=run.connection_id,
+            sync_run_id=run.id,
+            correlation_id=run.correlation_id,
+            operation="sync.run.recover",
+            result="success",
+            error_category="stale_run_timeout",
+            message=f"Recovered stale {prev_status} SyncRun into '{run.status}'.",
+            details={
+                "previous_status": prev_status,
+                "new_status": run.status,
+                "active_events": active_count,
+                "processed_events": processed_count,
+                "dead_lettered_events": dlq_count,
+                "timeout_seconds": run_timeout,
+            },
+        )
+
+    if events_recovered or events_dead_lettered or runs_recovered:
+        db.commit()
+
+    return {
+        "events_recovered": events_recovered,
+        "events_dead_lettered": events_dead_lettered,
+        "runs_recovered": runs_recovered,
+    }
+
+
+def schedule_due_retries(db: Session, *, limit: int = 50) -> int:
+    """Enqueue due retrying SyncEvents into the transactional outbox without bypassing RabbitMQ."""
+    now = utcnow()
+    due_events = (
+        db.execute(
+            select(SyncEvent)
+            .where(
+                SyncEvent.status == "retrying",
+                SyncEvent.next_retry_at.is_not(None),
+                SyncEvent.next_retry_at <= now,
+            )
+            .order_by(SyncEvent.next_retry_at.asc())
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        )
+        .scalars()
+        .all()
+    )
+
+    enqueued = 0
+    for ev in due_events:
+        if ev.attempt_count >= ev.max_attempts:
+            ev.status = "dead_lettered"
+            ev.next_retry_at = None
+            db.flush()
+            _reconcile_sync_run(db, organization_id=ev.organization_id, sync_run_id=ev.sync_run_id)
+            record_audit_event(
+                db,
+                organization_id=ev.organization_id,
+                actor_user_id=None,
+                connection_id=ev.connection_id,
+                sync_run_id=ev.sync_run_id,
+                event_id=ev.id,
+                correlation_id=ev.correlation_id,
+                operation="sync.event.retry_exhausted",
+                result="failure",
+                error_category=ev.last_error_category or "retry_exhausted",
+                message="Dead-lettered SyncEvent with exhausted max_attempts.",
+            )
+            continue
+
+        ev.status = "pending"
+        ev.next_retry_at = None
+        db.add(
+            OutboxEvent(
+                organization_id=ev.organization_id,
+                aggregate_type="sync_event",
+                aggregate_id=ev.id,
+                event_type="sync.event.process",
+                payload={
+                    "type": "sync.event.process",
+                    "organization_id": str(ev.organization_id),
+                    "connection_id": str(ev.connection_id),
+                    "sync_event_id": str(ev.id),
+                    "correlation_id": ev.correlation_id,
+                },
+                correlation_id=ev.correlation_id,
+            )
+        )
+        enqueued += 1
+
+    if due_events:
+        db.commit()
+    return enqueued
+
+
+def run_scheduled_polling(db: Session, *, limit: int = 20) -> dict[str, int]:
+    """Poll due SyncCheckpoints for active, healthy connections with polling support."""
+    now = utcnow()
+    due_ids = (
+        db.execute(
+            select(SyncCheckpoint.id)
+            .where(
+                SyncCheckpoint.next_poll_at.is_not(None),
+                SyncCheckpoint.next_poll_at <= now,
+            )
+            .order_by(SyncCheckpoint.next_poll_at.asc())
+            .limit(limit)
+        )
+        .scalars()
+        .all()
+    )
+
+    scheduled = 0
+    skipped = 0
+    failed = 0
+
+    for cp_id in due_ids:
+        cp = db.execute(
+            select(SyncCheckpoint)
+            .where(
+                SyncCheckpoint.id == cp_id,
+                SyncCheckpoint.next_poll_at.is_not(None),
+                SyncCheckpoint.next_poll_at <= utcnow(),
+            )
+            .with_for_update(skip_locked=True)
+        ).scalar_one_or_none()
+        if cp is None:
+            skipped += 1
+            continue
+
+        conn = db.execute(
+            select(IntegrationConnection).where(
+                IntegrationConnection.id == cp.connection_id,
+                IntegrationConnection.organization_id == cp.organization_id,
+            )
+        ).scalar_one_or_none()
+        if conn is None or conn.status != "active" or conn.health_status != "healthy":
+            db.commit()
+            skipped += 1
+            continue
+
+        manifest = db.execute(
+            select(ConnectorManifest).where(ConnectorManifest.id == conn.connector_manifest_id)
+        ).scalar_one_or_none()
+        if (
+            manifest is None
+            or manifest.status != "active"
+            or not bool((manifest.polling_capabilities or {}).get("supported"))
+        ):
+            db.commit()
+            skipped += 1
+            continue
+
+        active_def = db.execute(
+            select(IntegrationDefinition).where(
+                IntegrationDefinition.connection_id == conn.id,
+                IntegrationDefinition.organization_id == conn.organization_id,
+                IntegrationDefinition.status == "active",
+            )
+        ).scalar_one_or_none()
+        if active_def is None:
+            db.commit()
+            skipped += 1
+            continue
+
+        op_name = _resolve_poll_operation_name(active_def.resources, cp.external_resource)
+        if not op_name:
+            db.commit()
+            skipped += 1
+            continue
+
+        overlapping = db.execute(
+            select(SyncRun.id).where(
+                SyncRun.organization_id == cp.organization_id,
+                SyncRun.connection_id == conn.id,
+                SyncRun.external_resource == cp.external_resource,
+                SyncRun.status.in_(("running", "queued")),
+            )
+        ).first()
+        if overlapping is not None:
+            db.commit()
+            skipped += 1
+            continue
+
+        min_interval = int((manifest.polling_capabilities or {}).get("min_interval_seconds") or 10)
+        rpm_floor = max(1, int(60 / max(conn.rate_limit_rpm, 1))) if conn.rate_limit_rpm else 1
+        effective_interval = max(cp.poll_interval_seconds, min_interval, rpm_floor)
+
+        scheduler_ctx = TenantContext(
+            user_id=None,
+            email="scheduler@rch.internal",
+            organization_id=cp.organization_id,
+            role=MemberRole.OPERATOR,
+            correlation_id=get_correlation_id(),
+        )
+        try:
+            trigger_sync_run(
+                db,
+                scheduler_ctx,
+                TriggerSyncRequest(
+                    connection_id=conn.id,
+                    mode=SyncMode.SCHEDULED_POLL,
+                    resource_operation_name=op_name,
+                    external_resource=cp.external_resource,
+                    canonical_entity_type=cp.canonical_entity_type,
+                    process_immediately=False,
+                    max_attempts=conn.max_retries,
+                ),
+            )
+            cp_refreshed = db.execute(
+                select(SyncCheckpoint).where(SyncCheckpoint.id == cp.id)
+            ).scalar_one_or_none()
+            if cp_refreshed is not None:
+                cp_refreshed.next_poll_at = utcnow() + timedelta(seconds=effective_interval)
+                db.commit()
+            scheduled += 1
+        except Exception as exc:
+            logger.warning(
+                "Scheduled poll failed for connection=%s resource=%s: %s",
+                conn.id,
+                cp.external_resource,
+                exc,
+            )
+            cp_refreshed = db.execute(
+                select(SyncCheckpoint).where(SyncCheckpoint.id == cp.id)
+            ).scalar_one_or_none()
+            if cp_refreshed is not None:
+                now_err = utcnow()
+                cp_refreshed.last_polled_at = now_err
+                cp_refreshed.next_poll_at = now_err + timedelta(seconds=effective_interval)
+                db.commit()
+            failed += 1
+
+    return {"checkpoints_polled": scheduled, "checkpoints_skipped": skipped, "checkpoints_failed": failed}
+
+
+def get_sync_observability_summary(
+    db: Session, *, organization_id: uuid.UUID | None = None
+) -> dict[str, Any]:
+    """Compute operational sync visibility from existing SyncRun, SyncEvent, SyncCheckpoint, and AuditEvent tables."""
+    run_filters = [SyncRun.organization_id == organization_id] if organization_id else []
+    ev_filters = [SyncEvent.organization_id == organization_id] if organization_id else []
+    cp_filters = [SyncCheckpoint.organization_id == organization_id] if organization_id else []
+    audit_filters = [AuditEvent.organization_id == organization_id] if organization_id else []
+
+    last_successful_sync_at = db.execute(
+        select(func.max(SyncRun.completed_at)).where(
+            *run_filters, SyncRun.status.in_(("completed", "partial_failure"))
+        )
+    ).scalar_one_or_none()
+    last_attempted_sync_at = db.execute(
+        select(func.max(SyncRun.started_at)).where(*run_filters)
+    ).scalar_one_or_none()
+    next_scheduled_sync_at = db.execute(
+        select(func.min(SyncCheckpoint.next_poll_at))
+        .join(IntegrationConnection, IntegrationConnection.id == SyncCheckpoint.connection_id)
+        .where(
+            *cp_filters,
+            SyncCheckpoint.next_poll_at.is_not(None),
+            IntegrationConnection.status == "active",
+            IntegrationConnection.health_status == "healthy",
+        )
+    ).scalar_one_or_none()
+    failed_sync_count = (
+        db.execute(
+            select(func.count()).select_from(SyncEvent).where(*ev_filters, SyncEvent.status == "dead_lettered")
+        ).scalar_one()
+        + db.execute(
+            select(func.count()).select_from(SyncRun).where(*run_filters, SyncRun.status == "failed")
+        ).scalar_one()
+    )
+    retry_count = db.execute(
+        select(func.count()).select_from(SyncEvent).where(*ev_filters, SyncEvent.status == "retrying")
+    ).scalar_one()
+    recovery_count = db.execute(
+        select(func.count())
+        .select_from(AuditEvent)
+        .where(*audit_filters, AuditEvent.operation.in_(("sync.event.recover", "sync.run.recover")))
+    ).scalar_one()
+
+    return {
+        "last_successful_sync_at": last_successful_sync_at,
+        "last_attempted_sync_at": last_attempted_sync_at,
+        "next_scheduled_sync_at": next_scheduled_sync_at,
+        "failed_sync_count": int(failed_sync_count),
+        "retry_count": int(retry_count),
+        "recovery_count": int(recovery_count),
+    }
+
+
+def get_webhook_observability_summary(
+    db: Session, *, organization_id: uuid.UUID
+) -> dict[str, Any]:
+    """Compute Phase 3D webhook metrics and subscription health from AuditEvent, SyncEvent, OutboxEvent, and connections."""
+    accepted = int(
+        db.execute(
+            select(func.count())
+            .select_from(AuditEvent)
+            .where(
+                AuditEvent.organization_id == organization_id,
+                AuditEvent.operation == "sync.webhook.accepted",
+            )
+        ).scalar_one()
+    )
+    duplicates = int(
+        db.execute(
+            select(func.count())
+            .select_from(AuditEvent)
+            .where(
+                AuditEvent.organization_id == organization_id,
+                AuditEvent.operation == "sync.webhook.deduplicated",
+            )
+        ).scalar_one()
+    )
+    rejected_events = (
+        db.execute(
+            select(AuditEvent).where(
+                AuditEvent.organization_id == organization_id,
+                AuditEvent.operation.in_(("sync.webhook.rejected", "sync.webhook.verify")),
+                AuditEvent.result == "failure",
+            )
+        )
+        .scalars()
+        .all()
+    )
+    invalid_signatures = sum(
+        1 for a in rejected_events if (a.details or {}).get("code") in ("invalid_webhook_signature", "missing_webhook_signature")
+    )
+    expired_requests = sum(
+        1 for a in rejected_events if (a.details or {}).get("code") == "webhook_timestamp_expired"
+    )
+    replay_attempts = sum(
+        1 for a in rejected_events if (a.details or {}).get("code") == "webhook_replay_detected"
+    )
+    unsupported_events = sum(
+        1 for a in rejected_events if (a.details or {}).get("code") == "unsupported_webhook_event_type"
+    )
+    outbox_failures = int(
+        db.execute(
+            select(func.count())
+            .select_from(OutboxEvent)
+            .where(
+                OutboxEvent.organization_id == organization_id,
+                OutboxEvent.status == "failed",
+            )
+        ).scalar_one()
+    )
+    processing_failures = int(
+        db.execute(
+            select(func.count())
+            .select_from(SyncEvent)
+            .where(
+                SyncEvent.organization_id == organization_id,
+                SyncEvent.source_mode == "webhook",
+                SyncEvent.status == "dead_lettered",
+            )
+        ).scalar_one()
+    )
+    conns = (
+        db.execute(
+            select(IntegrationConnection).where(
+                IntegrationConnection.organization_id == organization_id
+            )
+        )
+        .scalars()
+        .all()
+    )
+    subscription_health = [
+        {
+            "connection_id": str(c.id),
+            "status": c.status,
+            "secret_configured": bool((c.extra_config or {}).get("webhook_secret_encrypted")),
+            "active_subscriptions": len(
+                [s for s in ((c.extra_config or {}).get("webhook_subscriptions") or []) if s.get("status") == "active"]
+            ),
+            "last_webhook_received_at": (c.extra_config or {}).get("last_webhook_received_at"),
+        }
+        for c in conns
+    ]
+    return {
+        "total_received": accepted + duplicates + len(rejected_events),
+        "accepted": accepted,
+        "rejected": len(rejected_events),
+        "invalid_signatures": invalid_signatures,
+        "expired_requests": expired_requests,
+        "replay_attempts": replay_attempts,
+        "duplicate_deliveries": duplicates,
+        "unsupported_events": unsupported_events,
+        "outbox_publishing_failures": outbox_failures,
+        "processing_failures": processing_failures,
+        "subscription_health": subscription_health,
+    }

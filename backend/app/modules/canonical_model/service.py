@@ -5,9 +5,11 @@ from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.database import utcnow
+from app.core.errors import NotFoundError, RCHError
 from app.core.security import TenantContext
 from app.core.telemetry import get_correlation_id
 from app.modules.audit.service import record_audit_event
@@ -217,25 +219,67 @@ def create_location(
     return _serialize_model(loc)
 
 
+def _parse_uuid_or_none(value: Any) -> uuid.UUID | None:
+    if not value:
+        return None
+    try:
+        return uuid.UUID(str(value))
+    except (ValueError, TypeError):
+        return None
+
+
 def upsert_inventory_balance(
     db: Session, ctx: TenantContext, payload: UpsertInventoryBalanceRequest
 ) -> dict[str, Any]:
+    from app.modules.ownership.schemas import EvaluateUpdateRequest
+    from app.modules.ownership.service import evaluate_field_update
+
+    product = db.execute(
+        select(Product).where(
+            Product.id == payload.product_id,
+            Product.organization_id == ctx.organization_id,
+        )
+    ).scalar_one_or_none()
+    if product is None:
+        raise NotFoundError("Product", payload.product_id)
+
+    location = db.execute(
+        select(InventoryLocation).where(
+            InventoryLocation.id == payload.location_id,
+            InventoryLocation.organization_id == ctx.organization_id,
+        )
+    ).scalar_one_or_none()
+    if location is None:
+        raise NotFoundError("InventoryLocation", payload.location_id)
+
     extensions, unknown = _split_unknown_fields(payload, set())
     avail = (
         payload.available_qty
         if payload.available_qty is not None
         else payload.on_hand_qty - payload.reserved_qty
     )
-    existing = db.execute(
-        select(InventoryBalance).where(
+    if payload.on_hand_qty < 0 or payload.reserved_qty < 0 or avail < 0:
+        raise RCHError(
+            status_code=422,
+            error_category="validation_error",
+            code="negative_inventory_quantity",
+            message="Inventory quantities (on_hand_qty, reserved_qty, available_qty) must be non-negative.",
+        )
+
+    stmt = (
+        select(InventoryBalance)
+        .where(
             InventoryBalance.organization_id == ctx.organization_id,
             InventoryBalance.product_id == payload.product_id,
             InventoryBalance.location_id == payload.location_id,
         )
-    ).scalar_one_or_none()
+        .with_for_update()
+    )
+    existing = db.execute(stmt).scalar_one_or_none()
 
+    created = False
     if existing is None:
-        existing = InventoryBalance(
+        candidate = InventoryBalance(
             organization_id=ctx.organization_id,
             product_id=payload.product_id,
             location_id=payload.location_id,
@@ -248,12 +292,67 @@ def upsert_inventory_balance(
             extensions=extensions,
             unknown_fields=unknown,
         )
-        db.add(existing)
-    else:
+        try:
+            with db.begin_nested():
+                db.add(candidate)
+                db.flush()
+            existing = candidate
+            created = True
+        except IntegrityError:
+            existing = db.execute(stmt).scalar_one_or_none()
+            if existing is None:
+                raise
+
+    if not created:
+        existing_src = _parse_uuid_or_none((existing.provenance or {}).get("source_connection_id"))
+        incoming_src = _parse_uuid_or_none((payload.provenance or {}).get("source_connection_id"))
+        incoming_fields = {
+            "on_hand_qty": payload.on_hand_qty,
+            "reserved_qty": payload.reserved_qty,
+            "available_qty": avail,
+        }
+        for field_name, incoming_val in incoming_fields.items():
+            existing_val = getattr(existing, field_name)
+            if Decimal(str(existing_val)) == Decimal(str(incoming_val)):
+                continue
+            decision = evaluate_field_update(
+                db,
+                organization_id=ctx.organization_id,
+                actor_user_id=ctx.user_id,
+                req=EvaluateUpdateRequest(
+                    entity_type="inventory_balance",
+                    entity_id=str(existing.id),
+                    field_name=field_name,
+                    existing_value=float(existing_val),
+                    incoming_value=float(incoming_val),
+                    existing_source_connection_id=existing_src,
+                    incoming_source_connection_id=incoming_src,
+                    existing_updated_at=existing.as_of_timestamp,
+                    incoming_updated_at=utcnow(),
+                    incoming_timestamp_reliable=True,
+                ),
+                commit=False,
+            )
+            if decision.decision != "apply_incoming":
+                db.rollback()
+                raise RCHError(
+                    status_code=409,
+                    error_category="ownership_conflict",
+                    code="ownership_policy_violation",
+                    message=decision.reason,
+                    details={
+                        "field_name": field_name,
+                        "decision": decision.decision,
+                        "conflict_id": str(decision.conflict_id) if decision.conflict_id else None,
+                    },
+                )
+
         existing.on_hand_qty = payload.on_hand_qty
         existing.reserved_qty = payload.reserved_qty
         existing.available_qty = avail
         existing.as_of_timestamp = utcnow()
+        if payload.provenance:
+            existing.provenance = {**(existing.provenance or {}), **payload.provenance}
         existing.extensions = {**existing.extensions, **extensions}
         existing.unknown_fields = {**existing.unknown_fields, **unknown}
     db.flush()
@@ -301,12 +400,37 @@ def create_sales_order(
     db.flush()
 
     created_lines: list[dict[str, Any]] = []
-    for line in payload.lines:
+    seen_line_numbers: set[int] = set()
+    for idx, line in enumerate(payload.lines, start=1):
+        line_num = line.line_number if line.line_number is not None else idx
+        if line_num in seen_line_numbers:
+            raise RCHError(
+                status_code=422,
+                error_category="validation_error",
+                code="duplicate_line_number",
+                message=f"Duplicate line_number '{line_num}' in sales order.",
+            )
+        seen_line_numbers.add(line_num)
+
+        prod_uom: str | None = None
+        if line.product_id is not None:
+            prod = db.execute(
+                select(Product).where(
+                    Product.id == line.product_id,
+                    Product.organization_id == ctx.organization_id,
+                )
+            ).scalar_one_or_none()
+            if prod is None:
+                raise NotFoundError("Product", line.product_id)
+            prod_uom = prod.uom
+
         row = SalesOrderLine(
             organization_id=ctx.organization_id,
             sales_order_id=order.id,
+            line_number=line_num,
             product_id=line.product_id,
             sku=line.sku,
+            uom=line.uom or prod_uom,
             quantity=line.quantity,
             unit_price=line.unit_price,
             schema_version=CANONICAL_SCHEMA_VERSION,

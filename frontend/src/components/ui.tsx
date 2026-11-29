@@ -1,6 +1,7 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useId, useRef, useState } from "react";
+import { AnimatePresence, HTMLMotionProps, motion } from "motion/react";
 
 export type BadgeTone = "ok" | "warn" | "danger" | "info" | "neutral";
 
@@ -24,7 +25,7 @@ export function StatusBadge({
 export function statusTone(status: string): BadgeTone {
   const s = (status || "").toLowerCase();
   if (
-    ["active", "healthy", "completed", "success", "processed", "loop_prevented", "validated", "resolved", "connected"].includes(
+    ["active", "healthy", "completed", "success", "processed", "loop_prevented", "validated", "resolved", "connected", "linked", "created_new"].includes(
       s
     )
   ) {
@@ -38,7 +39,7 @@ export function statusTone(status: string): BadgeTone {
     return "danger";
   }
   if (
-    ["draft", "pending", "awaiting_approval", "retrying", "deprecated", "uncertain_outcome", "partial_failure", "paused", "warning"].includes(
+    ["draft", "pending", "awaiting_approval", "awaiting_review", "retrying", "deprecated", "uncertain_outcome", "partial_failure", "paused", "warning"].includes(
       s
     )
   ) {
@@ -58,10 +59,11 @@ export function Button({
   children,
   className = "",
   ...rest
-}: React.ButtonHTMLAttributes<HTMLButtonElement> & {
+}: Omit<HTMLMotionProps<"button">, "children"> & {
   variant?: "primary" | "secondary" | "ghost" | "danger" | "danger-solid";
   size?: "sm" | "md";
   loading?: boolean;
+  children?: React.ReactNode;
 }) {
   const variantClass =
     variant === "secondary"
@@ -74,34 +76,44 @@ export function Button({
             ? "btn-danger-solid"
             : "";
   const sizeClass = size === "sm" ? "btn-sm" : "";
+  const isDisabled = Boolean(disabled || loading);
 
   return (
-    <button
+    <motion.button
       {...rest}
-      disabled={disabled || loading}
+      disabled={isDisabled}
+      aria-busy={loading || undefined}
+      whileHover={isDisabled ? undefined : { y: -1 }}
+      whileTap={isDisabled ? undefined : { scale: 0.985 }}
+      transition={{ duration: 0.14, ease: "easeOut" }}
       className={`btn ${variantClass} ${sizeClass} ${className}`.trim()}
     >
       {loading && <span className="spinner" aria-hidden="true" />}
       {children}
-    </button>
+    </motion.button>
   );
 }
 
 export function PageHeader({
+  eyebrow,
   title,
   subtitle,
   actions,
   breadcrumb,
+  variant = "default",
 }: {
+  eyebrow?: string;
   title: string;
   subtitle?: string;
   actions?: React.ReactNode;
   breadcrumb?: React.ReactNode;
+  variant?: "default" | "hero";
 }) {
-  return (
+  const inner = (
     <>
       {breadcrumb && <div className="breadcrumb-row">{breadcrumb}</div>}
-      <header className="page-header">
+      {eyebrow && <div className="page-eyebrow">{eyebrow}</div>}
+      <header className="page-header" style={variant === "hero" ? { marginBottom: 0 } : undefined}>
         <div>
           <h1 className="page-title">{title}</h1>
           {subtitle && <p className="page-subtitle">{subtitle}</p>}
@@ -109,6 +121,67 @@ export function PageHeader({
         {actions && <div className="page-actions">{actions}</div>}
       </header>
     </>
+  );
+  if (variant === "hero") {
+    return <div className="hero-horizon">{inner}</div>;
+  }
+  return inner;
+}
+
+export function FormField({
+  id,
+  label,
+  required = false,
+  hint,
+  error,
+  children,
+}: {
+  id: string;
+  label: string;
+  required?: boolean;
+  hint?: string;
+  error?: string | null;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="field">
+      <label className="label" htmlFor={id}>
+        {label}
+        {required && (
+          <span className="required-mark" aria-hidden="true">
+            *
+          </span>
+        )}
+      </label>
+      {children}
+      {hint && !error && <span className="field-hint">{hint}</span>}
+      {error && (
+        <span className="field-hint" style={{ color: "var(--danger)" }} role="alert">
+          {error}
+        </span>
+      )}
+    </div>
+  );
+}
+
+export function StepProgress({
+  steps,
+}: {
+  steps: Array<{ label: string; state: "done" | "active" | "pending" | "failed" }>;
+}) {
+  return (
+    <div className="stepper-track" role="list" aria-label="Progress steps">
+      {steps.map((step, idx) => (
+        <div
+          key={step.label}
+          role="listitem"
+          className={`stepper-node ${step.state === "pending" ? "" : step.state}`.trim()}
+        >
+          <span className="mono">{idx + 1}.</span>
+          <span>{step.label}</span>
+        </div>
+      ))}
+    </div>
   );
 }
 
@@ -156,7 +229,10 @@ export function AlertBanner({
   onDismiss?: () => void;
 }) {
   return (
-    <div
+    <motion.div
+      initial={{ opacity: 0, y: -4 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.18, ease: "easeOut" }}
       className={`alert alert-${tone}`}
       role={tone === "error" ? "alert" : "status"}
     >
@@ -174,7 +250,7 @@ export function AlertBanner({
           Dismiss
         </button>
       )}
-    </div>
+    </motion.div>
   );
 }
 
@@ -242,16 +318,101 @@ export function CollapsiblePanel({
           {open ? "Hide" : "Expand"}
         </span>
       </button>
-      {open && <div className="collapsible-body">{children}</div>}
+      <AnimatePresence initial={false}>
+        {open && (
+          <motion.div
+            initial={{ opacity: 0, height: 0 }}
+            animate={{ opacity: 1, height: "auto" }}
+            exit={{ opacity: 0, height: 0 }}
+            transition={{ duration: 0.2, ease: "easeOut" }}
+            style={{ overflow: "hidden" }}
+          >
+            <div className="collapsible-body">{children}</div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </section>
   );
 }
 
 export function Tooltip({ text }: { text: string }) {
+  const [open, setOpen] = useState(false);
+  const id = useId();
+  const wrapRef = useRef<HTMLSpanElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    function onDocClick(e: MouseEvent | TouchEvent) {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    }
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") setOpen(false);
+    }
+    document.addEventListener("mousedown", onDocClick);
+    document.addEventListener("touchstart", onDocClick);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDocClick);
+      document.removeEventListener("touchstart", onDocClick);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
   return (
-    <span className="tooltip-trigger" title={text} aria-label={text}>
-      ?
+    <span
+      ref={wrapRef}
+      className="tooltip-wrap"
+      onMouseEnter={() => setOpen(true)}
+      onMouseLeave={() => setOpen(false)}
+    >
+      <button
+        type="button"
+        className="tooltip-btn"
+        aria-label={text}
+        aria-expanded={open}
+        aria-describedby={open ? id : undefined}
+        onFocus={() => setOpen(true)}
+        onBlur={() => setOpen(false)}
+        onClick={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          setOpen((prev) => !prev);
+        }}
+      >
+        i
+      </button>
+      {open && (
+        <span id={id} role="tooltip" className="tooltip-popover">
+          {text}
+        </span>
+      )}
     </span>
+  );
+}
+
+export function LearnMore({
+  label = "Learn more",
+  children,
+}: {
+  label?: string;
+  children: React.ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="learn-more">
+      <button
+        type="button"
+        className="learn-more-btn"
+        aria-expanded={open}
+        onClick={() => setOpen((prev) => !prev)}
+      >
+        <span>{open ? "Hide details" : label}</span>
+        <span aria-hidden="true">{open ? "▴" : "▾"}</span>
+      </button>
+      {open && <div className="learn-more-body">{children}</div>}
+    </div>
   );
 }
 
@@ -274,32 +435,45 @@ export function ConfirmDialog({
   onConfirm: () => void;
   onCancel: () => void;
 }) {
-  if (!open) return null;
   return (
-    <div
-      className="modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="confirm-dialog-title"
-    >
-      <div className="modal-panel">
-        <h3 id="confirm-dialog-title" className="modal-title">
-          {title}
-        </h3>
-        <p className="modal-desc">{description}</p>
-        <div className="modal-actions">
-          <Button variant="secondary" onClick={onCancel} disabled={loading}>
-            Cancel
-          </Button>
-          <Button
-            variant={confirmTone === "danger" ? "danger-solid" : "primary"}
-            loading={loading}
-            onClick={onConfirm}
+    <AnimatePresence>
+      {open && (
+        <motion.div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="confirm-dialog-title"
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          transition={{ duration: 0.18 }}
+        >
+          <motion.div
+            className="modal-panel"
+            initial={{ opacity: 0, scale: 0.97, y: 6 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            exit={{ opacity: 0, scale: 0.97, y: 6 }}
+            transition={{ duration: 0.2, ease: "easeOut" }}
           >
-            {confirmLabel}
-          </Button>
-        </div>
-      </div>
-    </div>
+            <h3 id="confirm-dialog-title" className="modal-title">
+              {title}
+            </h3>
+            <p className="modal-desc">{description}</p>
+            <div className="modal-actions">
+              <Button variant="secondary" onClick={onCancel} disabled={loading}>
+                Cancel
+              </Button>
+              <Button
+                variant={confirmTone === "danger" ? "danger-solid" : "primary"}
+                loading={loading}
+                onClick={onConfirm}
+              >
+                {confirmLabel}
+              </Button>
+            </div>
+          </motion.div>
+        </motion.div>
+      )}
+    </AnimatePresence>
   );
 }
