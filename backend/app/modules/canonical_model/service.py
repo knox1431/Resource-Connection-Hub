@@ -463,6 +463,7 @@ ENTITY_MODEL_MAP = {
     "stock-movements": (StockMovement, "stock_movement"),
     "reservations": (Reservation, "reservation"),
     "sales-orders": (SalesOrder, "sales_order"),
+    "sales-order-lines": (SalesOrderLine, "sales_order_line"),
     "vendors": (Vendor, "vendor"),
     "purchase-requests": (PurchaseRequest, "purchase_request"),
     "purchase-order-references": (PurchaseOrderReference, "purchase_order_reference"),

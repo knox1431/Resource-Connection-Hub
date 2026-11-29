@@ -20,6 +20,7 @@ from app.modules.canonical_model.models import (
     InventoryBalance,
     InventoryLocation,
     Product,
+    PurchaseOrderLine,
     PurchaseOrderReference,
     PurchaseRequest,
     PurchaseRequestLine,
@@ -216,49 +217,21 @@ def _lock_inventory_balance_for_reservation(
     return balances[0]
 
 
-def _run_reserve_stock_step(
-    db: Session,
-    ctx: TenantContext,
-    execution: WorkflowExecution,
-    step: WorkflowStepExecution,
-    *,
-    reconcile_first: bool = False,
-) -> bool:
-    """Execute stock reservation against the external IMS connection.
-
-    Places an atomic local hold under SELECT ... FOR UPDATE before calling the
-    external provider so concurrent orders cannot oversell stock. Releases the
-    local hold on definitive external failure, and preserves it on uncertain outcome.
-    """
-    cfg = execution.context_payload
-    inv_conn_id = uuid.UUID(cfg["inventory_connection_id"])
-    sales_order_id = uuid.UUID(cfg["sales_order_id"])
-    order = db.get(SalesOrder, sales_order_id)
-    assert order is not None
-
-    lines = (
-        db.execute(
-            select(SalesOrderLine).where(
-                SalesOrderLine.organization_id == ctx.organization_id,
-                SalesOrderLine.sales_order_id == order.id,
-            )
-        )
-        .scalars()
-        .all()
-    )
-    first_line = lines[0]
+def _resolve_order_line_product(
+    db: Session, *, organization_id: uuid.UUID, line: SalesOrderLine
+) -> Product:
     product = (
         db.execute(
             select(Product).where(
-                Product.id == first_line.product_id,
-                Product.organization_id == ctx.organization_id,
+                Product.id == line.product_id,
+                Product.organization_id == organization_id,
             )
         ).scalar_one_or_none()
-        if first_line.product_id
+        if line.product_id
         else db.execute(
             select(Product).where(
-                Product.organization_id == ctx.organization_id,
-                Product.sku == first_line.sku,
+                Product.organization_id == organization_id,
+                Product.sku == line.sku,
             )
         ).scalar_one_or_none()
     )
@@ -267,161 +240,311 @@ def _run_reserve_stock_step(
             status_code=422,
             error_category="validation_error",
             code="product_not_found",
-            message=f"Product '{first_line.sku}' was not found for this organization.",
+            message=f"Product '{line.sku}' was not found for this organization.",
+        )
+    return product
+
+
+def _run_reserve_stock_step(
+    db: Session,
+    ctx: TenantContext,
+    execution: WorkflowExecution,
+    step: WorkflowStepExecution,
+    *,
+    reconcile_first: bool = False,
+) -> bool:
+    """Execute multi-line stock reservation against the external IMS connection.
+
+    1. Aggregates and locks all target InventoryBalance rows in deterministic sorted
+       (product_id, location_id) order in one short PostgreSQL transaction.
+    2. Places atomic local holds + pending Reservation rows per line, then commits.
+    3. Executes per-line external reservation calls outside DB row locks with
+       deterministic idempotency keys and independent outcome tracking.
+    """
+    cfg = dict(execution.context_payload or {})
+    inv_conn_id = uuid.UUID(cfg["inventory_connection_id"])
+    sales_order_id = uuid.UUID(cfg["sales_order_id"])
+    order = db.get(SalesOrder, sales_order_id)
+    assert order is not None
+
+    lines = (
+        db.execute(
+            select(SalesOrderLine)
+            .where(
+                SalesOrderLine.organization_id == ctx.organization_id,
+                SalesOrderLine.sales_order_id == order.id,
+            )
+            .order_by(SalesOrderLine.line_number.asc().nulls_last(), SalesOrderLine.created_at.asc(), SalesOrderLine.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+    if not lines:
+        raise RCHError(
+            status_code=422,
+            error_category="validation_error",
+            code="empty_sales_order",
+            message=f"SalesOrder '{order.order_number}' has no order lines.",
         )
 
     requested_location_id = uuid.UUID(cfg["location_id"]) if cfg.get("location_id") else None
-    reservation_id_str = cfg.get("reservation_id")
-    reservation = db.get(Reservation, uuid.UUID(reservation_id_str)) if reservation_id_str else None
-
     step.status = "running"
     step.attempt_count += 1
     step.external_connection_id = inv_conn_id
     step.started_at = step.started_at or utcnow()
     step.timeout_at = utcnow() + timedelta(seconds=60)
 
-    requested_qty = first_line.quantity
-    if reservation is None and not reconcile_first:
-        balance = _lock_inventory_balance_for_reservation(
-            db,
-            organization_id=ctx.organization_id,
-            product=product,
-            location_id=requested_location_id,
-        )
-        available_qty = balance.available_qty
-        qty_to_reserve = min(available_qty, requested_qty)
-        shortage_qty = max(requested_qty - qty_to_reserve, Decimal("0"))
+    line_plans: list[dict[str, Any]] = list(cfg.get("line_reservations") or [])
+    shortage_lines: list[dict[str, Any]] = list(cfg.get("shortage_lines") or [])
 
-        if qty_to_reserve > 0:
-            reservation = Reservation(
-                organization_id=ctx.organization_id,
-                sales_order_id=order.id,
-                sales_order_line_id=first_line.id,
-                workflow_execution_id=execution.id,
-                product_id=product.id,
-                location_id=balance.location_id,
-                quantity=qty_to_reserve,
-                status="pending",
-                schema_version=CANONICAL_SCHEMA_VERSION,
+    if not line_plans and not reconcile_first:
+        # Resolve products & target (product_id, location_id) pairs for every line
+        resolved_lines: list[tuple[SalesOrderLine, Product, uuid.UUID]] = []
+        unique_pairs: set[tuple[uuid.UUID, uuid.UUID]] = set()
+        for line in lines:
+            prod = _resolve_order_line_product(db, organization_id=ctx.organization_id, line=line)
+            if requested_location_id is not None:
+                target_loc_id = requested_location_id
+            else:
+                loc_ids = (
+                    db.execute(
+                        select(InventoryBalance.location_id).where(
+                            InventoryBalance.organization_id == ctx.organization_id,
+                            InventoryBalance.product_id == prod.id,
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                if len(loc_ids) > 1:
+                    raise RCHError(
+                        status_code=422,
+                        error_category="validation_error",
+                        code="ambiguous_inventory_location",
+                        message=f"Multiple inventory locations found for product '{prod.sku}'. Specify 'location_id'.",
+                    )
+                if not loc_ids:
+                    raise RCHError(
+                        status_code=422,
+                        error_category="validation_error",
+                        code="inventory_balance_not_found",
+                        message=f"No inventory balance found for product '{prod.sku}'.",
+                    )
+                target_loc_id = loc_ids[0]
+            resolved_lines.append((line, prod, target_loc_id))
+            unique_pairs.add((prod.id, target_loc_id))
+
+        # Acquire all InventoryBalance row locks in deterministic sorted (product_id, location_id) order
+        locked_balances: dict[tuple[uuid.UUID, uuid.UUID], InventoryBalance] = {}
+        remaining_avail: dict[tuple[uuid.UUID, uuid.UUID], Decimal] = {}
+        for prod_id, loc_id in sorted(unique_pairs, key=lambda pair: (str(pair[0]), str(pair[1]))):
+            bal = db.execute(
+                select(InventoryBalance)
+                .where(
+                    InventoryBalance.organization_id == ctx.organization_id,
+                    InventoryBalance.product_id == prod_id,
+                    InventoryBalance.location_id == loc_id,
+                )
+                .with_for_update()
+            ).scalar_one_or_none()
+            if bal is None:
+                raise RCHError(
+                    status_code=422,
+                    error_category="validation_error",
+                    code="inventory_balance_not_found",
+                    message=f"No inventory balance found for product '{prod_id}' at location '{loc_id}'.",
+                )
+            locked_balances[(prod_id, loc_id)] = bal
+            remaining_avail[(prod_id, loc_id)] = bal.available_qty
+
+        line_plans = []
+        shortage_lines = []
+        for line, prod, loc_id in resolved_lines:
+            key = (prod.id, loc_id)
+            avail = remaining_avail[key]
+            qty_to_reserve = min(avail, line.quantity)
+            shortage_qty = max(line.quantity - qty_to_reserve, Decimal("0"))
+            remaining_avail[key] = avail - qty_to_reserve
+
+            res_id: str | None = None
+            if qty_to_reserve > 0:
+                reservation = Reservation(
+                    organization_id=ctx.organization_id,
+                    sales_order_id=order.id,
+                    sales_order_line_id=line.id,
+                    workflow_execution_id=execution.id,
+                    product_id=prod.id,
+                    location_id=loc_id,
+                    quantity=qty_to_reserve,
+                    status="pending",
+                    schema_version=CANONICAL_SCHEMA_VERSION,
+                )
+                db.add(reservation)
+                db.flush()
+                res_id = str(reservation.id)
+
+                bal = locked_balances[key]
+                bal.reserved_qty = bal.reserved_qty + qty_to_reserve
+                bal.available_qty = max(bal.on_hand_qty - bal.reserved_qty, Decimal("0"))
+
+            line_plans.append(
+                {
+                    "sales_order_line_id": str(line.id),
+                    "line_number": line.line_number,
+                    "product_id": str(prod.id),
+                    "sku": line.sku,
+                    "uom": line.uom or prod.uom,
+                    "location_id": str(loc_id),
+                    "requested_qty": float(line.quantity),
+                    "reserved_qty": float(qty_to_reserve),
+                    "shortage_qty": float(shortage_qty),
+                    "reservation_id": res_id,
+                    "status": "pending" if qty_to_reserve > 0 else "no_stock",
+                    "external_reservation_ref": None,
+                }
             )
-            db.add(reservation)
-            db.flush()
+            if shortage_qty > 0:
+                unit_cost = float(prod.unit_cost if prod and prod.unit_cost is not None else line.unit_price)
+                shortage_lines.append(
+                    {
+                        "sales_order_line_id": str(line.id),
+                        "line_number": line.line_number,
+                        "product_id": str(prod.id),
+                        "sku": line.sku,
+                        "uom": line.uom or prod.uom,
+                        "requested_qty": float(line.quantity),
+                        "available_qty": float(avail),
+                        "shortage_qty": float(shortage_qty),
+                        "unit_cost": unit_cost,
+                    }
+                )
 
-            # Atomic local hold before external call so concurrent orders see reduced availability
-            balance.reserved_qty = balance.reserved_qty + qty_to_reserve
-            balance.available_qty = max(balance.on_hand_qty - balance.reserved_qty, Decimal("0"))
-
-            cfg = dict(cfg)
-            cfg["reservation_id"] = str(reservation.id)
-            cfg["location_id"] = str(balance.location_id)
-            execution.context_payload = cfg
-            # Commit local hold before execute_connection_request() commits internally
-            db.commit()
+        total_reserved = sum((Decimal(str(p["reserved_qty"])) for p in line_plans), Decimal("0"))
+        total_shortage = sum((Decimal(str(p["shortage_qty"])) for p in line_plans), Decimal("0"))
+        cfg["line_reservations"] = line_plans
+        cfg["shortage_lines"] = shortage_lines
+        cfg["reserved_qty"] = float(total_reserved)
+        cfg["shortage_qty"] = float(total_shortage)
+        first_res = next((p for p in line_plans if p.get("reservation_id")), None)
+        if first_res is not None:
+            cfg["reservation_id"] = first_res["reservation_id"]
+            cfg["location_id"] = first_res["location_id"]
+        if shortage_lines:
+            cfg["shortage_sku"] = shortage_lines[0]["sku"]
+            cfg["shortage_unit_cost"] = shortage_lines[0]["unit_cost"]
+        execution.context_payload = cfg
+        # Commit atomic local holds BEFORE any external HTTP call
+        db.commit()
     else:
-        target_loc_id = reservation.location_id if reservation is not None else requested_location_id
-        balance = _lock_inventory_balance_for_reservation(
-            db,
-            organization_id=ctx.organization_id,
-            product=product,
-            location_id=target_loc_id,
-        )
-        qty_to_reserve = reservation.quantity if reservation is not None else Decimal("0")
-        shortage_qty = max(requested_qty - qty_to_reserve, Decimal("0"))
         db.flush()
 
-    if qty_to_reserve <= 0:
+    active_reservations = [p for p in line_plans if Decimal(str(p["reserved_qty"])) > 0]
+    if not active_reservations:
         step.status = "completed"
         step.completed_at = utcnow()
         step.output_payload = {
             "reserved_qty": 0.0,
-            "shortage_qty": float(shortage_qty),
+            "shortage_qty": float(cfg.get("shortage_qty", 0.0)),
+            "line_reservations": line_plans,
             "note": "No available stock to reserve; proceeding to procurement shortage.",
         }
-        cfg = dict(execution.context_payload)
-        cfg["reserved_qty"] = 0.0
-        cfg["shortage_qty"] = float(shortage_qty)
-        cfg["shortage_sku"] = first_line.sku
-        cfg["shortage_unit_cost"] = float(product.unit_cost if product else first_line.unit_price)
-        execution.context_payload = cfg
         execution.checkpoint_step_index = 2
         db.commit()
         return True
 
-    # If recovering from an uncertain write outcome, ALWAYS reconcile BEFORE retrying!
-    ext_ref: str | None = None
-    reconciled_existing = False
-    if reconcile_first:
-        try:
-            probe = execute_connection_request(
-                db,
-                ctx,
-                inv_conn_id,
-                ExecuteRequestInput(
-                    resource_name=cfg["reservation_reconcile_resource_name"],
-                    path_params={"ext_id": step.idempotency_key},
-                ),
-            )
-            if isinstance(probe.data, dict) and probe.data.get("ext_id"):
-                ext_ref = str(probe.data["ext_id"])
-                reconciled_existing = True
-        except RCHError:
-            # 404 means the uncertain write did NOT commit -> safe to retry with same idempotency_key
-            reconciled_existing = False
+    # Execute per-line external reservation calls outside DB row locks
+    single_active = len(active_reservations) == 1
+    any_reconciled = False
+    for idx, plan in enumerate(active_reservations):
+        if plan.get("status") == "confirmed" and plan.get("external_reservation_ref"):
+            continue
+        res_uuid = uuid.UUID(plan["reservation_id"])
+        qty_to_reserve = Decimal(str(plan["reserved_qty"]))
+        line_idem = step.idempotency_key if single_active else f"{step.idempotency_key}:{res_uuid}"
+        line_plans = [dict(p) for p in line_plans]
+        plan = next(p for p in line_plans if p.get("reservation_id") == str(res_uuid))
+        plan["idempotency_key"] = line_idem
 
-    if not reconciled_existing:
-        try:
-            write_res = execute_connection_request(
-                db,
-                ctx,
-                inv_conn_id,
-                ExecuteRequestInput(
-                    resource_name=cfg["reservation_resource_name"],
-                    json_body={
-                        "order_ext_id": order.order_number,
-                        "product_ext_id": first_line.sku,
-                        "quantity": float(qty_to_reserve),
-                    },
-                    idempotency_key=step.idempotency_key,
-                ),
-            )
-            if isinstance(write_res.data, dict) and write_res.data.get("ext_id"):
-                ext_ref = str(write_res.data["ext_id"])
-            else:
-                raise RCHError(
-                    status_code=502,
-                    error_category="malformed_response",
-                    code="missing_external_reservation_ref",
-                    message="External provider did not return an external reservation reference.",
+        ext_ref: str | None = None
+        reconciled_existing = False
+        if reconcile_first or plan.get("status") == "uncertain":
+            try:
+                probe = execute_connection_request(
+                    db,
+                    ctx,
+                    inv_conn_id,
+                    ExecuteRequestInput(
+                        resource_name=cfg["reservation_reconcile_resource_name"],
+                        path_params={"ext_id": line_idem},
+                    ),
                 )
-        except RCHError as exc:
-            is_uncertain = exc.error_category in UNCERTAIN_WRITE_CATEGORIES and (
-                exc.details.get("upstream_status") in (504, 503, None)
-            )
-            step.error_category = exc.error_category
-            step.error_message = exc.message
-            if is_uncertain:
-                step.status = "uncertain_outcome"
-                execution.status = "uncertain_outcome"
-                execution.error_message = (
-                    "External reservation write ended with an uncertain outcome. "
-                    "Run reconciliation before retrying to prevent duplicate stock reservation."
+                if isinstance(probe.data, dict) and probe.data.get("ext_id"):
+                    ext_ref = str(probe.data["ext_id"])
+                    reconciled_existing = True
+                    any_reconciled = True
+            except RCHError:
+                reconciled_existing = False
+
+        if not reconciled_existing:
+            try:
+                write_res = execute_connection_request(
+                    db,
+                    ctx,
+                    inv_conn_id,
+                    ExecuteRequestInput(
+                        resource_name=cfg["reservation_resource_name"],
+                        json_body={
+                            "order_ext_id": order.order_number,
+                            "product_ext_id": plan["sku"],
+                            "quantity": float(qty_to_reserve),
+                        },
+                        idempotency_key=line_idem,
+                    ),
                 )
-                if reservation is not None:
-                    reservation.status = "uncertain"
-            else:
-                step.status = "failed"
-                execution.status = "failed"
-                execution.error_message = f"External reservation failed: {exc.message}"
-                if reservation is not None:
-                    reservation.status = "failed"
-                # Definitive external failure -> release local hold under row lock
-                if qty_to_reserve > 0:
+                if isinstance(write_res.data, dict) and write_res.data.get("ext_id"):
+                    ext_ref = str(write_res.data["ext_id"])
+                else:
+                    raise RCHError(
+                        status_code=502,
+                        error_category="malformed_response",
+                        code="missing_external_reservation_ref",
+                        message="External provider did not return an external reservation reference.",
+                    )
+            except RCHError as exc:
+                is_uncertain = exc.error_category in UNCERTAIN_WRITE_CATEGORIES and (
+                    exc.details.get("upstream_status") in (504, 503, None)
+                )
+                locked_exec = db.execute(
+                    select(WorkflowExecution).where(WorkflowExecution.id == execution.id).with_for_update()
+                ).scalar_one()
+                locked_step = _get_step(db, execution.id, 1)
+                locked_res = db.execute(
+                    select(Reservation).where(Reservation.id == res_uuid).with_for_update()
+                ).scalar_one()
+                locked_step.error_category = exc.error_category
+                locked_step.error_message = exc.message
+
+                if is_uncertain:
+                    plan["status"] = "uncertain"
+                    locked_res.status = "uncertain"
+                    locked_step.status = "uncertain_outcome"
+                    locked_exec.status = "uncertain_outcome"
+                    locked_exec.error_message = (
+                        "External reservation write ended with an uncertain outcome. "
+                        "Run reconciliation before retrying to prevent duplicate stock reservation."
+                    )
+                else:
+                    plan["status"] = "failed"
+                    locked_res.status = "failed"
+                    locked_step.status = "failed"
+                    locked_exec.status = "failed"
+                    locked_exec.error_message = f"External reservation failed: {exc.message}"
                     locked_bal = db.execute(
                         select(InventoryBalance)
                         .where(
                             InventoryBalance.organization_id == ctx.organization_id,
-                            InventoryBalance.product_id == product.id,
-                            InventoryBalance.location_id == balance.location_id,
+                            InventoryBalance.product_id == uuid.UUID(plan["product_id"]),
+                            InventoryBalance.location_id == uuid.UUID(plan["location_id"]),
                         )
                         .with_for_update()
                     ).scalar_one_or_none()
@@ -431,82 +554,98 @@ def _run_reserve_stock_step(
                             locked_bal.on_hand_qty - locked_bal.reserved_qty, Decimal("0")
                         )
 
-            record_audit_event(
-                db,
-                organization_id=ctx.organization_id,
-                actor_user_id=ctx.user_id,
-                connection_id=inv_conn_id,
-                workflow_execution_id=execution.id,
-                correlation_id=execution.correlation_id,
-                operation="workflow.step.reserve_stock",
-                result="failure",
-                error_category=exc.error_category,
-                message=execution.error_message,
-                details={"step_status": step.status, "idempotency_key": step.idempotency_key},
-            )
-            db.commit()
-            return False
+                err_cfg = dict(locked_exec.context_payload or {})
+                err_cfg["line_reservations"] = line_plans
+                locked_exec.context_payload = err_cfg
+                record_audit_event(
+                    db,
+                    organization_id=ctx.organization_id,
+                    actor_user_id=ctx.user_id,
+                    connection_id=inv_conn_id,
+                    workflow_execution_id=locked_exec.id,
+                    correlation_id=locked_exec.correlation_id,
+                    operation="workflow.step.reserve_stock",
+                    result="failure",
+                    error_category=exc.error_category,
+                    message=locked_exec.error_message,
+                    details={
+                        "step_status": locked_step.status,
+                        "reservation_id": str(res_uuid),
+                        "idempotency_key": line_idem,
+                    },
+                )
+                db.commit()
+                return False
 
-    # External reservation ACTUALLY succeeded (or reconciled as committed) -> confirm canonical state!
-    locked_bal = db.execute(
-        select(InventoryBalance)
-        .where(
-            InventoryBalance.organization_id == ctx.organization_id,
-            InventoryBalance.product_id == product.id,
-            InventoryBalance.location_id == balance.location_id,
-        )
-        .with_for_update()
-    ).scalar_one_or_none()
-    if reservation is not None:
-        reservation.status = "confirmed"
-        reservation.external_reservation_ref = ext_ref
-    if locked_bal is not None:
+        # External reservation for this line confirmed -> persist Reservation + StockMovement
+        locked_exec = db.execute(
+            select(WorkflowExecution).where(WorkflowExecution.id == execution.id).with_for_update()
+        ).scalar_one()
+        locked_res = db.execute(
+            select(Reservation).where(Reservation.id == res_uuid).with_for_update()
+        ).scalar_one()
+        locked_res.status = "confirmed"
+        locked_res.external_reservation_ref = ext_ref
+        plan["status"] = "confirmed"
+        plan["external_reservation_ref"] = ext_ref
+
         db.add(
             StockMovement(
                 organization_id=ctx.organization_id,
-                product_id=locked_bal.product_id,
-                location_id=locked_bal.location_id,
+                product_id=uuid.UUID(plan["product_id"]),
+                location_id=uuid.UUID(plan["location_id"]),
                 movement_type="reservation",
                 quantity_delta=-qty_to_reserve,
-                reference_type="workflow_execution",
-                reference_id=str(execution.id),
+                reference_type="reservation",
+                reference_id=str(res_uuid),
                 schema_version=CANONICAL_SCHEMA_VERSION,
             )
         )
+        upd_cfg = dict(locked_exec.context_payload or {})
+        upd_cfg["line_reservations"] = line_plans
+        if not upd_cfg.get("external_reservation_ref"):
+            upd_cfg["external_reservation_ref"] = ext_ref
+        locked_exec.context_payload = upd_cfg
+        db.commit()
 
-    step.status = "completed"
-    step.external_operation_ref = ext_ref
-    step.error_category = None
-    step.error_message = None
-    step.completed_at = utcnow()
-    step.output_payload = {
-        "reserved_qty": float(qty_to_reserve),
-        "shortage_qty": float(shortage_qty),
-        "external_reservation_ref": ext_ref,
-        "recovered_via_reconciliation": reconciled_existing,
+    # All active lines confirmed
+    confirmed_reservations = [p for p in line_plans if Decimal(str(p["reserved_qty"])) > 0]
+    locked_exec = db.execute(
+        select(WorkflowExecution).where(WorkflowExecution.id == execution.id).with_for_update()
+    ).scalar_one()
+    locked_step = _get_step(db, execution.id, 1)
+    first_ext_ref = confirmed_reservations[0].get("external_reservation_ref") if confirmed_reservations else None
+    locked_step.status = "completed"
+    locked_step.external_operation_ref = first_ext_ref
+    locked_step.error_category = None
+    locked_step.error_message = None
+    locked_step.completed_at = utcnow()
+    locked_step.output_payload = {
+        "reserved_qty": float(cfg.get("reserved_qty", 0.0)),
+        "shortage_qty": float(cfg.get("shortage_qty", 0.0)),
+        "external_reservation_ref": first_ext_ref,
+        "recovered_via_reconciliation": any_reconciled,
+        "line_reservations": line_plans,
     }
-    cfg = dict(execution.context_payload)
-    cfg["reserved_qty"] = float(qty_to_reserve)
-    cfg["shortage_qty"] = float(shortage_qty)
-    cfg["shortage_sku"] = first_line.sku
-    cfg["shortage_unit_cost"] = float(product.unit_cost if product else first_line.unit_price)
-    cfg["external_reservation_ref"] = ext_ref
-    execution.context_payload = cfg
-    execution.checkpoint_step_index = 2
-    execution.status = "running"
-    execution.error_message = None
+    final_cfg = dict(locked_exec.context_payload or {})
+    final_cfg["line_reservations"] = line_plans
+    final_cfg["external_reservation_ref"] = first_ext_ref
+    locked_exec.context_payload = final_cfg
+    locked_exec.checkpoint_step_index = 2
+    locked_exec.status = "running"
+    locked_exec.error_message = None
 
     record_audit_event(
         db,
         organization_id=ctx.organization_id,
         actor_user_id=ctx.user_id,
         connection_id=inv_conn_id,
-        workflow_execution_id=execution.id,
-        correlation_id=execution.correlation_id,
+        workflow_execution_id=locked_exec.id,
+        correlation_id=locked_exec.correlation_id,
         operation="workflow.step.reserve_stock",
         result="success",
-        message=f"Confirmed external stock reservation '{ext_ref}' (reconciled={reconciled_existing}).",
-        details=step.output_payload,
+        message=f"Confirmed external stock reservations ({len(active_reservations)} line(s), reconciled={any_reconciled}).",
+        details=locked_step.output_payload,
     )
     db.commit()
     return True
@@ -515,12 +654,23 @@ def _run_reserve_stock_step(
 def _run_shortage_and_approval_gate(
     db: Session, ctx: TenantContext, execution: WorkflowExecution
 ) -> None:
-    cfg = execution.context_payload
+    cfg = dict(execution.context_payload or {})
+    shortage_lines: list[dict[str, Any]] = list(cfg.get("shortage_lines") or [])
     shortage_qty = Decimal(str(cfg.get("shortage_qty", 0)))
+    if not shortage_lines and shortage_qty > 0 and cfg.get("shortage_sku"):
+        shortage_lines = [
+            {
+                "product_id": None,
+                "sku": cfg["shortage_sku"],
+                "shortage_qty": float(shortage_qty),
+                "unit_cost": float(cfg.get("shortage_unit_cost", 0)),
+            }
+        ]
+
     step2 = _get_step(db, execution.id, 2)
     step3 = _get_step(db, execution.id, 3)
 
-    if shortage_qty <= 0:
+    if shortage_qty <= 0 and not shortage_lines:
         step2.status = "completed"
         step2.completed_at = utcnow()
         step2.output_payload = {"purchase_request_created": False, "reason": "Full stock reserved"}
@@ -537,8 +687,14 @@ def _run_shortage_and_approval_gate(
         db.commit()
         return
 
-    # Create Purchase Request for shortage
-    unit_cost = Decimal(str(cfg.get("shortage_unit_cost", 0)))
+    if cfg.get("purchase_request_id"):
+        return
+
+    # Create Purchase Request + N PurchaseRequestLines for all shortages
+    total_est = sum(
+        (Decimal(str(sl["shortage_qty"])) * Decimal(str(sl.get("unit_cost", 0))) for sl in shortage_lines),
+        Decimal("0"),
+    )
     pr_num = f"PR-{execution.id.hex[:8].upper()}"
     pr = PurchaseRequest(
         organization_id=ctx.organization_id,
@@ -546,22 +702,24 @@ def _run_shortage_and_approval_gate(
         vendor_id=uuid.UUID(cfg["vendor_id"]) if cfg.get("vendor_id") else None,
         request_number=pr_num,
         status="pending_approval",
-        total_estimated_amount=shortage_qty * unit_cost,
+        total_estimated_amount=total_est,
         currency="USD",
         schema_version=CANONICAL_SCHEMA_VERSION,
     )
     db.add(pr)
     db.flush()
-    db.add(
-        PurchaseRequestLine(
-            organization_id=ctx.organization_id,
-            purchase_request_id=pr.id,
-            sku=cfg["shortage_sku"],
-            quantity=shortage_qty,
-            estimated_unit_cost=unit_cost,
-            schema_version=CANONICAL_SCHEMA_VERSION,
+    for sl in shortage_lines:
+        db.add(
+            PurchaseRequestLine(
+                organization_id=ctx.organization_id,
+                purchase_request_id=pr.id,
+                product_id=uuid.UUID(sl["product_id"]) if sl.get("product_id") else None,
+                sku=sl["sku"],
+                quantity=Decimal(str(sl["shortage_qty"])),
+                estimated_unit_cost=Decimal(str(sl.get("unit_cost", 0))),
+                schema_version=CANONICAL_SCHEMA_VERSION,
+            )
         )
-    )
     step2.status = "completed"
     step2.started_at = utcnow()
     step2.completed_at = utcnow()
@@ -569,6 +727,7 @@ def _run_shortage_and_approval_gate(
         "purchase_request_id": str(pr.id),
         "request_number": pr_num,
         "shortage_qty": float(shortage_qty),
+        "line_count": len(shortage_lines),
     }
 
     # Pause at Step 3: Approval Gate!
@@ -576,7 +735,6 @@ def _run_shortage_and_approval_gate(
     step3.started_at = utcnow()
     step3.timeout_at = utcnow() + timedelta(hours=24)
 
-    cfg = dict(execution.context_payload)
     cfg["purchase_request_id"] = str(pr.id)
     cfg["purchase_request_number"] = pr_num
     execution.context_payload = cfg
@@ -591,8 +749,8 @@ def _run_shortage_and_approval_gate(
         correlation_id=execution.correlation_id,
         operation="workflow.approval_gate.paused",
         result="pending",
-        message=f"Purchase request {pr_num} created for shortage of {shortage_qty}; awaiting approval.",
-        details={"purchase_request_id": str(pr.id), "shortage_qty": float(shortage_qty)},
+        message=f"Purchase request {pr_num} created for {len(shortage_lines)} shortage line(s) ({shortage_qty} total units); awaiting approval.",
+        details={"purchase_request_id": str(pr.id), "shortage_qty": float(shortage_qty), "line_count": len(shortage_lines)},
     )
     db.commit()
 
@@ -610,11 +768,49 @@ def _run_submit_purchase_order_step(
     pr = db.get(PurchaseRequest, uuid.UUID(cfg["purchase_request_id"]))
     assert pr is not None
 
+    pr_lines = (
+        db.execute(
+            select(PurchaseRequestLine)
+            .where(
+                PurchaseRequestLine.organization_id == ctx.organization_id,
+                PurchaseRequestLine.purchase_request_id == pr.id,
+            )
+            .order_by(PurchaseRequestLine.created_at.asc(), PurchaseRequestLine.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+
     step4.status = "running"
     step4.attempt_count += 1
     step4.external_connection_id = proc_conn_id
     step4.started_at = step4.started_at or utcnow()
     db.flush()
+
+    if len(pr_lines) > 1:
+        conn = db.get(IntegrationConnection, proc_conn_id)
+        manifest = db.get(ConnectorManifest, conn.connector_manifest_id) if conn is not None else None
+        po_caps = (manifest.read_write_capabilities.get("purchase_orders") or {}) if manifest else {}
+        if po_caps.get("multi_line") is False:
+            step4.status = "failed"
+            step4.error_category = "unsupported_capability"
+            step4.error_message = "Procurement connector manifest does not support multi-line purchase order submission."
+            execution.status = "failed"
+            execution.error_message = step4.error_message
+            record_audit_event(
+                db,
+                organization_id=ctx.organization_id,
+                actor_user_id=ctx.user_id,
+                connection_id=proc_conn_id,
+                workflow_execution_id=execution.id,
+                correlation_id=execution.correlation_id,
+                operation="workflow.step.submit_po",
+                result="failure",
+                error_category="unsupported_capability",
+                message=step4.error_message,
+            )
+            db.commit()
+            return
 
     ext_po_id: str | None = None
     reconciled_existing = False
@@ -646,8 +842,16 @@ def _run_submit_purchase_order_step(
                     json_body={
                         "vendor_ext_id": str(cfg.get("vendor_id") or "VENDOR-DEFAULT"),
                         "reference_number": pr.request_number,
-                        "sku": cfg["shortage_sku"],
-                        "quantity": cfg["shortage_qty"],
+                        "sku": pr_lines[0].sku if pr_lines else cfg.get("shortage_sku"),
+                        "quantity": float(pr_lines[0].quantity) if pr_lines else cfg.get("shortage_qty", 0),
+                        "lines": [
+                            {
+                                "sku": ln.sku,
+                                "quantity": float(ln.quantity),
+                                "unit_price": float(ln.estimated_unit_cost),
+                            }
+                            for ln in pr_lines
+                        ],
                     },
                     idempotency_key=step4.idempotency_key,
                 ),
@@ -697,9 +901,25 @@ def _run_submit_purchase_order_step(
         po_number=f"PO-{execution.id.hex[:8].upper()}",
         external_po_id=ext_po_id,
         status="submitted",
+        total_amount=pr.total_estimated_amount,
+        currency=pr.currency,
         schema_version=CANONICAL_SCHEMA_VERSION,
     )
     db.add(po_ref)
+    db.flush()
+    for ln in pr_lines:
+        db.add(
+            PurchaseOrderLine(
+                organization_id=ctx.organization_id,
+                purchase_order_id=po_ref.id,
+                product_id=ln.product_id,
+                sku=ln.sku,
+                quantity=ln.quantity,
+                unit_price=ln.estimated_unit_cost,
+                line_total=ln.quantity * ln.estimated_unit_cost,
+                schema_version=CANONICAL_SCHEMA_VERSION,
+            )
+        )
     pr.status = "ordered"
     db.flush()
 
@@ -1109,11 +1329,31 @@ def reconcile_uncertain_workflow(
     if execution is None:
         raise NotFoundError("WorkflowExecution", execution_id)
 
-    comp_state = (execution.context_payload or {}).get("compensation_state")
+    cfg = execution.context_payload or {}
+    comp_state = cfg.get("compensation_state")
+    res_comps = cfg.get("reservation_compensations") or {}
+    has_incomplete_comp = comp_state in (
+        "pending",
+        "uncertain",
+        "external_released",
+        "needs_human_intervention",
+    ) or any(
+        isinstance(v, dict)
+        and v.get("compensation_state")
+        in ("pending", "uncertain", "external_released", "needs_human_intervention")
+        for v in res_comps.values()
+    )
     if execution.status == "compensated" and comp_state == "completed":
         return _serialize_execution(db, execution)
-    if comp_state in ("pending", "uncertain", "external_released", "needs_human_intervention") and (
-        execution.status in ("uncertain_outcome", "needs_human_intervention", "running", "awaiting_approval")
+    if has_incomplete_comp and (
+        execution.status
+        in (
+            "uncertain_outcome",
+            "needs_human_intervention",
+            "running",
+            "awaiting_approval",
+            "compensation_in_progress",
+        )
     ):
         return compensate_workflow(db, ctx, execution_id)
 
@@ -1143,23 +1383,91 @@ def reconcile_uncertain_workflow(
     return _serialize_execution(db, execution)
 
 
+def _sync_line_plans_from_comps(
+    line_plans: list[dict[str, Any]], res_comps: dict[str, dict[str, Any]]
+) -> list[dict[str, Any]]:
+    updated: list[dict[str, Any]] = []
+    for raw in line_plans:
+        item = dict(raw)
+        rid = item.get("reservation_id")
+        if rid and rid in res_comps:
+            comp = res_comps[rid]
+            cstate = comp.get("compensation_state")
+            if comp.get("external_reservation_ref"):
+                item["external_reservation_ref"] = comp["external_reservation_ref"]
+            if cstate == "completed":
+                item["status"] = "released"
+            elif cstate == "not_required" and comp.get("creation_outcome") == "failed":
+                item["status"] = "failed"
+            elif cstate == "uncertain":
+                item["status"] = "uncertain"
+            item["compensation_state"] = cstate
+        updated.append(item)
+    return updated
+
+
+def _derive_workflow_comp_summary(res_comps: dict[str, dict[str, Any]]) -> tuple[str, str]:
+    """Return (workflow_status, top_level_compensation_state) from per-reservation states.
+
+    Precedence:
+    1. Any needs_human_intervention (or failed) -> needs_human_intervention
+    2. Otherwise, any uncertain -> uncertain_outcome
+    3. Otherwise, any pending or external_released -> compensation_in_progress
+    4. All reservations completed or not_required -> compensated
+    """
+    states = [str(v.get("compensation_state") or "") for v in res_comps.values()]
+    if not states:
+        return "compensated", "completed"
+    if any(s in ("needs_human_intervention", "failed") for s in states):
+        return "needs_human_intervention", "needs_human_intervention"
+    if any(s == "uncertain" for s in states):
+        return "uncertain_outcome", "uncertain"
+    if any(s == "pending" for s in states):
+        return "compensation_in_progress", "pending"
+    if any(s in ("external_released", "needs_local_release") for s in states):
+        return "compensation_in_progress", "external_released"
+    if all(s in ("completed", "not_required") for s in states):
+        return "compensated", "completed"
+    return "compensation_in_progress", "pending"
+
+
+def _is_fresh_pending(started_raw: str | None) -> bool:
+    if not started_raw:
+        return False
+    try:
+        started_dt = datetime.fromisoformat(started_raw)
+        return (utcnow() - started_dt).total_seconds() < 30.0
+    except ValueError:
+        return False
+
+
 def compensate_workflow(
     db: Session, ctx: TenantContext, execution_id: uuid.UUID
 ) -> WorkflowExecutionResponse:
-    """Execute 3-stage idempotent compensating release for a workflow's stock reservation.
+    """Execute 3-stage idempotent per-reservation compensating release & crash recovery.
 
-    Stage 1 (short TX): Lock WorkflowExecution & Reservation, validate state/capability,
-                        and persist compensation intent before releasing DB locks.
-    Stage 2 (no locks): Execute external DELETE outside DB row locks (skipped if already
-                        confirmed released in a prior attempt).
-    Stage 3 (short TX): Lock WorkflowExecution, Reservation, and InventoryBalance in
-                        deterministic order; restore reserved_qty & available_qty exactly
-                        once, insert exactly one release StockMovement, and mark compensated.
+    Stage 1 (short TX): Lock WorkflowExecution & Reservations, resolve/claim eligible
+                        reservations, and persist compensation intent before releasing DB locks.
+    Stage 1.5 & 2 (no locks): Independently per reservation, resolve uncertain creation via
+                        provider lookup, run recovery lookup when recovering stale/uncertain
+                        release, or execute external DELETE outside DB row locks.
+    Stage 3 (short TX): Lock WorkflowExecution, Reservations, and InventoryBalances in
+                        deterministic sorted order; restore reserved_qty & available_qty
+                        exactly once per reservation, insert one release StockMovement per
+                        released reservation, and derive workflow-level status.
     """
     # ------------------------------------------------------------------
     # Stage 1 — Claim compensation (serialize concurrent in-flight callers)
     # ------------------------------------------------------------------
-    needs_recovery_lookup = False
+    target_reservations: list[Reservation] = []
+    res_comps: dict[str, dict[str, Any]] = {}
+    claim_plan: list[dict[str, Any]] = []
+    is_multiline_mode = False
+    inv_conn_id: uuid.UUID | None = None
+    reconcile_res_name: str | None = None
+    delete_res_name: str | None = None
+    lookup_supported_for_conn = False
+
     for _ in range(40):
         execution = db.execute(
             select(WorkflowExecution)
@@ -1177,23 +1485,141 @@ def compensate_workflow(
             db.commit()
             return _serialize_execution(db, execution)
 
-        comp_state = cfg.get("compensation_state")
-        if comp_state == "pending":
-            started_raw = cfg.get("compensation_started_at")
-            is_fresh = False
-            if started_raw:
-                try:
-                    started_dt = datetime.fromisoformat(started_raw)
-                    is_fresh = (utcnow() - started_dt).total_seconds() < 30.0
-                except ValueError:
-                    is_fresh = False
-            if is_fresh:
-                db.commit()
-                time.sleep(0.05)
-                continue
-            needs_recovery_lookup = True
-        elif comp_state in ("uncertain", "needs_human_intervention") and not cfg.get("external_released_at"):
-            needs_recovery_lookup = True
+        line_plans: list[dict[str, Any]] = list(cfg.get("line_reservations") or [])
+        plan_by_res_id: dict[str, dict[str, Any]] = {
+            str(p["reservation_id"]): p for p in line_plans if p.get("reservation_id")
+        }
+        candidate_res_ids: set[uuid.UUID] = set()
+        for rid in plan_by_res_id:
+            candidate_res_ids.add(uuid.UUID(rid))
+        if cfg.get("reservation_id"):
+            candidate_res_ids.add(uuid.UUID(str(cfg["reservation_id"])))
+
+        res_stmt = (
+            select(Reservation)
+            .where(
+                Reservation.organization_id == ctx.organization_id,
+                Reservation.sales_order_id == uuid.UUID(cfg["sales_order_id"]),
+                (
+                    (Reservation.workflow_execution_id == execution.id)
+                    | (Reservation.id.in_(candidate_res_ids) if candidate_res_ids else False)
+                ),
+            )
+            .order_by(Reservation.id.asc())
+            .with_for_update()
+        )
+        target_reservations = list(db.execute(res_stmt).scalars().all())
+
+        if not target_reservations:
+            res_id_str = cfg.get("reservation_id")
+            ext_res_ref = cfg.get("external_reservation_ref")
+            if not res_id_str and not ext_res_ref:
+                raise RCHError(
+                    status_code=400,
+                    error_category="validation_error",
+                    code="nothing_to_compensate",
+                    message="No confirmed external reservation exists to compensate.",
+                )
+            raise RCHError(
+                status_code=404,
+                error_category="not_found",
+                code="reservation_not_found",
+                message=(
+                    f"Reservation '{res_id_str}' was not found for this workflow execution."
+                    if res_id_str
+                    else "Reservation record reference is missing from workflow context."
+                ),
+            )
+
+        is_multiline_mode = len(target_reservations) > 1 or len(line_plans) > 1
+        step1 = _get_step(db, execution.id, 1)
+        inv_conn_id = uuid.UUID(cfg["inventory_connection_id"])
+        conn = db.get(IntegrationConnection, inv_conn_id)
+        assert conn is not None
+        manifest = db.get(ConnectorManifest, conn.connector_manifest_id)
+        assert manifest is not None
+
+        existing_comps = dict(cfg.get("reservation_compensations") or {})
+        res_comps = {}
+        any_fresh_pending = False
+
+        for res in target_reservations:
+            rid_str = str(res.id)
+            lp = plan_by_res_id.get(rid_str) or {}
+            prev = dict(existing_comps.get(rid_str) or {})
+
+            # Sync single-line legacy context mutations (e.g. crash/timeout recovery tests)
+            if not is_multiline_mode:
+                if cfg.get("compensation_state") in (
+                    "pending",
+                    "uncertain",
+                    "external_released",
+                    "needs_human_intervention",
+                    "completed",
+                ):
+                    prev["compensation_state"] = cfg["compensation_state"]
+                if cfg.get("compensation_started_at"):
+                    prev["compensation_started_at"] = cfg["compensation_started_at"]
+                if cfg.get("external_released_at"):
+                    prev["external_released_at"] = cfg["external_released_at"]
+                if cfg.get("compensation_idempotency_key"):
+                    prev["compensation_idempotency_key"] = cfg["compensation_idempotency_key"]
+
+            ext_ref = (
+                res.external_reservation_ref
+                or prev.get("external_reservation_ref")
+                or lp.get("external_reservation_ref")
+                or (cfg.get("external_reservation_ref") if not is_multiline_mode else None)
+            )
+            creation_idem = (
+                prev.get("creation_idempotency_key")
+                or lp.get("idempotency_key")
+                or (step1.idempotency_key if len(target_reservations) == 1 else f"{step1.idempotency_key}:{rid_str}")
+            )
+            comp_idem = (
+                prev.get("compensation_idempotency_key")
+                or (
+                    cfg.get("compensation_idempotency_key")
+                    if not is_multiline_mode and cfg.get("compensation_idempotency_key")
+                    else None
+                )
+                or f"{execution.idempotency_key}:compensate:{rid_str}"
+            )
+            comp_state = prev.get("compensation_state")
+            if not comp_state:
+                if res.status == "released":
+                    comp_state = "completed"
+                elif res.status == "failed":
+                    comp_state = "not_required"
+                else:
+                    comp_state = "not_started"
+
+            if comp_state == "pending" and _is_fresh_pending(prev.get("compensation_started_at")):
+                any_fresh_pending = True
+
+            res_comps[rid_str] = {
+                "reservation_id": rid_str,
+                "sales_order_line_id": str(res.sales_order_line_id) if res.sales_order_line_id else lp.get("sales_order_line_id"),
+                "workflow_execution_id": str(execution.id),
+                "external_reservation_ref": ext_ref,
+                "external_provider": manifest.provider_name,
+                "inventory_connection_id": str(inv_conn_id),
+                "creation_idempotency_key": creation_idem,
+                "compensation_idempotency_key": comp_idem,
+                "creation_outcome": prev.get("creation_outcome") or res.status,
+                "compensation_state": comp_state,
+                "last_reconciliation_result": prev.get("last_reconciliation_result"),
+                "failure_reason": prev.get("failure_reason"),
+                "compensation_started_at": prev.get("compensation_started_at"),
+                "external_released_at": prev.get("external_released_at"),
+                "compensation_completed_at": prev.get("compensation_completed_at"),
+                "updated_at": utcnow().isoformat(),
+            }
+
+        if any_fresh_pending:
+            db.commit()
+            time.sleep(0.05)
+            continue
         break
     else:
         raise RCHError(
@@ -1203,104 +1629,76 @@ def compensate_workflow(
             message="Compensation is currently in progress for this workflow execution.",
         )
 
-    res_id_str = cfg.get("reservation_id")
-    ext_res_ref = cfg.get("external_reservation_ref")
-    if not res_id_str and not ext_res_ref:
-        raise RCHError(
-            status_code=400,
-            error_category="validation_error",
-            code="nothing_to_compensate",
-            message="No confirmed external reservation exists to compensate.",
-        )
-    if not res_id_str:
-        raise RCHError(
-            status_code=404,
-            error_category="not_found",
-            code="reservation_not_found",
-            message="Reservation record reference is missing from workflow context.",
-        )
-
-    reservation = db.execute(
-        select(Reservation)
-        .where(
-            Reservation.id == uuid.UUID(res_id_str),
-            Reservation.organization_id == ctx.organization_id,
-            Reservation.sales_order_id == uuid.UUID(cfg["sales_order_id"]),
-        )
-        .with_for_update()
-    ).scalar_one_or_none()
-    if reservation is None:
-        raise RCHError(
-            status_code=404,
-            error_category="not_found",
-            code="reservation_not_found",
-            message=f"Reservation '{res_id_str}' was not found for this workflow execution.",
-        )
-
-    if reservation.status == "released":
-        # Already released; ensure execution reflects compensated idempotently if movement exists
-        existing_rel = db.execute(
-            select(StockMovement).where(
-                StockMovement.organization_id == ctx.organization_id,
-                StockMovement.movement_type == "release",
-                StockMovement.reference_type == "reservation",
-                StockMovement.reference_id == str(reservation.id),
+    # Single-line legacy pre-checks (preserve Phase 4E / 4E.2 exact HTTP codes)
+    if not is_multiline_mode and len(target_reservations) == 1:
+        sole_res = target_reservations[0]
+        sole_comp = res_comps[str(sole_res.id)]
+        sole_ext_ref = sole_comp.get("external_reservation_ref")
+        if sole_res.status == "released":
+            existing_rel = db.execute(
+                select(StockMovement).where(
+                    StockMovement.organization_id == ctx.organization_id,
+                    StockMovement.movement_type == "release",
+                    StockMovement.reference_type == "reservation",
+                    StockMovement.reference_id == str(sole_res.id),
+                )
+            ).scalar_one_or_none()
+            if existing_rel is not None or execution.status == "compensated":
+                step1 = _get_step(db, execution.id, 1)
+                step1.status = "compensated"
+                execution.status = "compensated"
+                execution.completed_at = execution.completed_at or utcnow()
+                sole_comp["compensation_state"] = "completed"
+                cfg["compensation_state"] = "completed"
+                cfg["reservation_compensations"] = res_comps
+                execution.context_payload = cfg
+                db.commit()
+                return _serialize_execution(db, execution)
+            raise RCHError(
+                status_code=409,
+                error_category="validation_error",
+                code="invalid_reservation_state",
+                message="Reservation is already marked 'released' without a release StockMovement; investigation required.",
             )
-        ).scalar_one_or_none()
-        if existing_rel is not None or execution.status == "compensated":
-            step1 = _get_step(db, execution.id, 1)
-            step1.status = "compensated"
-            execution.status = "compensated"
-            execution.completed_at = execution.completed_at or utcnow()
-            cfg["compensation_state"] = "completed"
-            execution.context_payload = cfg
-            db.commit()
-            return _serialize_execution(db, execution)
-        raise RCHError(
-            status_code=409,
-            error_category="validation_error",
-            code="invalid_reservation_state",
-            message="Reservation is already marked 'released' without a release StockMovement; investigation required.",
-        )
+        if sole_res.status == "failed":
+            raise RCHError(
+                status_code=409,
+                error_category="validation_error",
+                code="invalid_reservation_state",
+                message="Cannot compensate a reservation in 'failed' state; local hold was already released.",
+            )
+        if sole_res.status == "pending":
+            raise RCHError(
+                status_code=409,
+                error_category="validation_error",
+                code="reconciliation_required",
+                message=(
+                    f"Cannot compensate reservation in '{sole_res.status}' state without a confirmed "
+                    "external reservation reference. Reconcile the reservation step first."
+                ),
+            )
+        if sole_res.status != "uncertain" and not sole_ext_ref:
+            raise RCHError(
+                status_code=400,
+                error_category="validation_error",
+                code="nothing_to_compensate",
+                message="No confirmed external reservation exists to compensate.",
+            )
 
-    if reservation.status == "failed":
-        raise RCHError(
-            status_code=409,
-            error_category="validation_error",
-            code="invalid_reservation_state",
-            message="Cannot compensate a reservation in 'failed' state; local hold was already released.",
-        )
-
-    if reservation.status == "pending" or (reservation.status == "uncertain" and not ext_res_ref):
-        raise RCHError(
-            status_code=409,
-            error_category="validation_error",
-            code="reconciliation_required",
-            message=(
-                f"Cannot compensate reservation in '{reservation.status}' state without a confirmed "
-                "external reservation reference. Reconcile the reservation step first."
-            ),
-        )
-
-    if not ext_res_ref:
-        raise RCHError(
-            status_code=400,
-            error_category="validation_error",
-            code="nothing_to_compensate",
-            message="No confirmed external reservation exists to compensate.",
-        )
-
-    inv_conn_id = uuid.UUID(cfg["inventory_connection_id"])
-    conn = db.get(IntegrationConnection, inv_conn_id)
-    assert conn is not None
-    manifest = db.get(ConnectorManifest, conn.connector_manifest_id)
-    assert manifest is not None
-
+    # Verify connector compensation capability
     supports_comp = bool(
         (manifest.read_write_capabilities.get("reservations") or {}).get("compensate", False)
     )
     if not supports_comp:
+        for comp in res_comps.values():
+            if comp["compensation_state"] not in ("completed", "not_required"):
+                comp["compensation_state"] = "needs_human_intervention"
+                comp["failure_reason"] = "Connector manifest does not support compensating release."
+                comp["updated_at"] = utcnow().isoformat()
         cfg["compensation_state"] = "needs_human_intervention"
+        cfg["reservation_compensations"] = res_comps
+        if line_plans:
+            cfg["line_reservations"] = _sync_line_plans_from_comps(line_plans, res_comps)
         execution.context_payload = cfg
         execution.status = "needs_human_intervention"
         execution.error_message = (
@@ -1327,34 +1725,141 @@ def compensate_workflow(
             message=execution.error_message,
         )
 
-    already_external_released = cfg.get("compensation_state") == "external_released" or bool(
-        cfg.get("external_released_at")
-    )
-    if already_external_released:
-        needs_recovery_lookup = False
-
     reconcile_res_name = cfg.get("reservation_reconcile_resource_name")
-    lookup_supported = False
-    if needs_recovery_lookup:
-        defn = get_active_definition_or_400(db, ctx.organization_id, conn.id)
-        reconcile_resource = next(
-            (
-                r
-                for r in (defn.resources or [])
-                if r.get("name") == reconcile_res_name and str(r.get("method", "")).upper() == "GET"
-            ),
-            None,
-        )
-        supports_read = bool((manifest.read_write_capabilities.get("reservations") or {}).get("read", False))
-        lookup_supported = bool(reconcile_resource is not None and supports_read and ext_res_ref)
-        if not lookup_supported:
-            cfg["compensation_state"] = "needs_human_intervention"
-            execution.context_payload = cfg
-            execution.status = "needs_human_intervention"
-            execution.error_message = (
-                "Stale or uncertain compensation requires provider reservation lookup, "
-                "which is unavailable for this connection; human intervention required."
+    delete_res_name = cfg.get("reservation_delete_resource_name")
+    defn = get_active_definition_or_400(db, ctx.organization_id, conn.id)
+    reconcile_resource = next(
+        (
+            r
+            for r in (defn.resources or [])
+            if r.get("name") == reconcile_res_name and str(r.get("method", "")).upper() == "GET"
+        ),
+        None,
+    )
+    res_caps = manifest.read_write_capabilities.get("reservations") or {}
+    supports_read = bool(res_caps.get("read", False))
+    lookup_supported_for_conn = bool(reconcile_resource is not None and supports_read)
+
+    if reconcile_resource is not None and "supports_client_ref_lookup" in reconcile_resource:
+        supports_client_ref_lookup = bool(reconcile_resource["supports_client_ref_lookup"])
+    elif "supports_client_ref_lookup" in res_caps:
+        supports_client_ref_lookup = bool(res_caps["supports_client_ref_lookup"])
+    else:
+        supports_client_ref_lookup = bool(manifest.is_test_provider)
+
+    if reconcile_resource is not None and "authoritative_404_absence" in reconcile_resource:
+        authoritative_404_absence = bool(reconcile_resource["authoritative_404_absence"])
+    elif "authoritative_404_absence" in res_caps:
+        authoritative_404_absence = bool(res_caps["authoritative_404_absence"])
+    else:
+        authoritative_404_absence = bool(manifest.is_test_provider)
+
+    creation_lookup_supported = bool(lookup_supported_for_conn and supports_client_ref_lookup)
+
+    # Determine per-reservation Stage 1 claim
+    claim_plan = []
+    for res in target_reservations:
+        rid_str = str(res.id)
+        comp = res_comps[rid_str]
+        cstate = comp["compensation_state"]
+        ext_ref = comp.get("external_reservation_ref")
+        already_external_released = cstate == "external_released" or bool(comp.get("external_released_at"))
+
+        if cstate in ("completed", "not_required"):
+            continue
+        if res.status == "released":
+            existing_rel = db.execute(
+                select(StockMovement).where(
+                    StockMovement.organization_id == ctx.organization_id,
+                    StockMovement.movement_type == "release",
+                    StockMovement.reference_type == "reservation",
+                    StockMovement.reference_id == rid_str,
+                )
+            ).scalar_one_or_none()
+            if existing_rel is not None:
+                comp["compensation_state"] = "completed"
+                comp["compensation_completed_at"] = comp.get("compensation_completed_at") or utcnow().isoformat()
+                continue
+        if res.status == "failed" and is_multiline_mode:
+            comp["compensation_state"] = "not_required"
+            comp["creation_outcome"] = "failed"
+            continue
+
+        if already_external_released:
+            comp["compensation_state"] = "external_released"
+            continue
+
+        if res.status == "uncertain" and not ext_ref:
+            # Section 4 / 4G.2D.1: External creation outcome is uncertain -> requires client-ref lookup capability
+            if not creation_lookup_supported or not comp.get("creation_idempotency_key"):
+                comp["compensation_state"] = "needs_human_intervention"
+                comp["last_reconciliation_result"] = "creation_lookup_unsupported"
+                comp["failure_reason"] = (
+                    "External reservation creation outcome is uncertain and provider lookup by client reference is unavailable."
+                )
+                comp["updated_at"] = utcnow().isoformat()
+                if not is_multiline_mode:
+                    cfg["compensation_state"] = "needs_human_intervention"
+                    cfg["reservation_compensations"] = res_comps
+                    execution.context_payload = cfg
+                    execution.status = "needs_human_intervention"
+                    execution.error_message = comp["failure_reason"]
+                    db.commit()
+                    raise RCHError(
+                        status_code=409,
+                        error_category="reconciliation_required",
+                        code="reconciliation_required",
+                        message=comp["failure_reason"],
+                    )
+                continue
+            comp["compensation_state"] = "pending"
+            comp["compensation_started_at"] = utcnow().isoformat()
+            comp["updated_at"] = utcnow().isoformat()
+            claim_plan.append(
+                {
+                    "reservation_id": rid_str,
+                    "needs_creation_lookup": True,
+                    "needs_recovery_lookup": False,
+                }
             )
+            continue
+
+        needs_recovery_lookup = cstate in ("pending", "uncertain", "needs_human_intervention", "failed")
+        if needs_recovery_lookup:
+            if not (lookup_supported_for_conn and ext_ref):
+                comp["compensation_state"] = "needs_human_intervention"
+                comp["last_reconciliation_result"] = "lookup_unsupported"
+                comp["failure_reason"] = (
+                    "Stale or uncertain compensation requires provider reservation lookup, "
+                    "which is unavailable for this connection; human intervention required."
+                )
+                comp["updated_at"] = utcnow().isoformat()
+                if not is_multiline_mode:
+                    cfg["compensation_state"] = "needs_human_intervention"
+                    cfg["reservation_compensations"] = res_comps
+                    execution.context_payload = cfg
+                    execution.status = "needs_human_intervention"
+                    execution.error_message = comp["failure_reason"]
+                    record_audit_event(
+                        db,
+                        organization_id=ctx.organization_id,
+                        actor_user_id=ctx.user_id,
+                        connection_id=inv_conn_id,
+                        workflow_execution_id=execution.id,
+                        correlation_id=execution.correlation_id,
+                        operation="workflow.compensate.recovery",
+                        result="failure",
+                        error_category="reconciliation_required",
+                        message=execution.error_message,
+                    )
+                    db.commit()
+                    raise RCHError(
+                        status_code=409,
+                        error_category="reconciliation_required",
+                        code="reconciliation_required",
+                        message=execution.error_message,
+                    )
+                continue
             record_audit_event(
                 db,
                 organization_id=ctx.organization_id,
@@ -1363,75 +1868,182 @@ def compensate_workflow(
                 workflow_execution_id=execution.id,
                 correlation_id=execution.correlation_id,
                 operation="workflow.compensate.recovery",
-                result="failure",
-                error_category="reconciliation_required",
-                message=execution.error_message,
+                result="success",
+                message=f"Starting provider lookup recovery for reservation '{ext_ref}'.",
+                details={"reservation_id": rid_str},
             )
-            db.commit()
-            raise RCHError(
-                status_code=409,
-                error_category="reconciliation_required",
-                code="reconciliation_required",
-                message=execution.error_message,
-            )
-        record_audit_event(
-            db,
-            organization_id=ctx.organization_id,
-            actor_user_id=ctx.user_id,
-            connection_id=inv_conn_id,
-            workflow_execution_id=execution.id,
-            correlation_id=execution.correlation_id,
-            operation="workflow.compensate.recovery",
-            result="success",
-            message=f"Starting provider lookup recovery for reservation '{ext_res_ref}'.",
+
+        comp["compensation_state"] = "pending"
+        comp["compensation_started_at"] = utcnow().isoformat()
+        comp["updated_at"] = utcnow().isoformat()
+        claim_plan.append(
+            {
+                "reservation_id": rid_str,
+                "needs_creation_lookup": False,
+                "needs_recovery_lookup": needs_recovery_lookup,
+            }
         )
 
-    comp_idem_key = cfg.get("compensation_idempotency_key") or f"{execution.idempotency_key}:compensate:{reservation.id}"
-    if not already_external_released:
-        cfg["compensation_state"] = "pending"
-        cfg["compensation_idempotency_key"] = comp_idem_key
-        cfg["compensation_started_at"] = utcnow().isoformat()
-        execution.context_payload = cfg
+    if not is_multiline_mode and len(target_reservations) == 1:
+        sole_comp = res_comps[str(target_reservations[0].id)]
+        cfg["compensation_state"] = sole_comp["compensation_state"]
+        cfg["compensation_idempotency_key"] = sole_comp["compensation_idempotency_key"]
+        if sole_comp.get("compensation_started_at"):
+            cfg["compensation_started_at"] = sole_comp["compensation_started_at"]
+    cfg["reservation_compensations"] = res_comps
+    if line_plans:
+        cfg["line_reservations"] = _sync_line_plans_from_comps(line_plans, res_comps)
+    execution.context_payload = cfg
     # Commit Stage 1 so all DB row locks are released BEFORE any external HTTP call
     db.commit()
 
     # ------------------------------------------------------------------
-    # Stage 1.5 — Provider Lookup Probe (when recovering stale/uncertain claim)
+    # Stage 1.5 & Stage 2 — Per-reservation external lookup & release (no DB locks)
     # ------------------------------------------------------------------
-    if needs_recovery_lookup and not already_external_released:
-        lookup_confirmed_absent = False
-        try:
-            probe = execute_connection_request(
-                db,
-                ctx,
-                inv_conn_id,
-                ExecuteRequestInput(
-                    resource_name=reconcile_res_name,
-                    path_params={"ext_id": ext_res_ref},
-                ),
-            )
-            probe_status = (
-                str(probe.data.get("status", "")).lower() if isinstance(probe.data, dict) else ""
-            )
-            if probe_status in ("released", "cancelled", "canceled", "deleted"):
-                lookup_confirmed_absent = True
-            else:
-                record_audit_event(
+    for item in claim_plan:
+        rid_str = item["reservation_id"]
+        res_uuid = uuid.UUID(rid_str)
+        comp = dict(res_comps[rid_str])
+        ext_ref = comp.get("external_reservation_ref")
+        comp_idem_key = comp["compensation_idempotency_key"]
+        skip_delete = False
+
+        # Step A: Resolve uncertain external creation first
+        if item["needs_creation_lookup"]:
+            creation_idem = comp["creation_idempotency_key"]
+            try:
+                probe = execute_connection_request(
                     db,
-                    organization_id=ctx.organization_id,
-                    actor_user_id=ctx.user_id,
-                    connection_id=inv_conn_id,
-                    workflow_execution_id=execution.id,
-                    correlation_id=execution.correlation_id,
-                    operation="workflow.compensate.recovery",
-                    result="success",
-                    message=f"Provider lookup confirmed reservation '{ext_res_ref}' still exists; retrying DELETE.",
+                    ctx,
+                    inv_conn_id,
+                    ExecuteRequestInput(
+                        resource_name=reconcile_res_name,
+                        path_params={"ext_id": creation_idem},
+                    ),
                 )
-                db.commit()
-        except RCHError as exc:
-            if exc.status_code == 404 or exc.details.get("upstream_status") == 404:
-                lookup_confirmed_absent = True
-            else:
+                if isinstance(probe.data, dict) and probe.data.get("ext_id"):
+                    ext_ref = str(probe.data["ext_id"])
+                    locked_exec = db.execute(
+                        select(WorkflowExecution)
+                        .where(
+                            WorkflowExecution.id == execution_id,
+                            WorkflowExecution.organization_id == ctx.organization_id,
+                        )
+                        .with_for_update()
+                    ).scalar_one()
+                    locked_res = db.execute(
+                        select(Reservation)
+                        .where(
+                            Reservation.id == res_uuid,
+                            Reservation.organization_id == ctx.organization_id,
+                        )
+                        .with_for_update()
+                    ).scalar_one()
+                    locked_res.external_reservation_ref = ext_ref
+                    locked_res.status = "confirmed"
+                    comp["external_reservation_ref"] = ext_ref
+                    comp["creation_outcome"] = "confirmed"
+                    comp["last_reconciliation_result"] = "creation_confirmed"
+                    comp["updated_at"] = utcnow().isoformat()
+                    u_cfg = dict(locked_exec.context_payload or {})
+                    u_comps = dict(u_cfg.get("reservation_compensations") or {})
+                    u_comps[rid_str] = comp
+                    u_cfg["reservation_compensations"] = u_comps
+                    if u_cfg.get("line_reservations"):
+                        u_cfg["line_reservations"] = _sync_line_plans_from_comps(
+                            list(u_cfg["line_reservations"]), u_comps
+                        )
+                    if not is_multiline_mode:
+                        u_cfg["external_reservation_ref"] = ext_ref
+                    locked_exec.context_payload = u_cfg
+                    db.commit()
+                    res_comps[rid_str] = comp
+                else:
+                    raise RCHError(
+                        status_code=502,
+                        error_category="malformed_response",
+                        code="missing_external_reservation_ref",
+                        message="Provider lookup returned no external reservation reference.",
+                    )
+            except RCHError as exc:
+                if exc.status_code == 404 or exc.details.get("upstream_status") == 404:
+                    locked_exec = db.execute(
+                        select(WorkflowExecution)
+                        .where(
+                            WorkflowExecution.id == execution_id,
+                            WorkflowExecution.organization_id == ctx.organization_id,
+                        )
+                        .with_for_update()
+                    ).scalar_one()
+                    if not authoritative_404_absence:
+                        # 4G.2D.1: 404 cannot establish absence (e.g. eventual consistency) -> preserve local hold!
+                        comp["compensation_state"] = "needs_human_intervention"
+                        comp["last_reconciliation_result"] = "creation_404_ambiguous"
+                        comp["failure_reason"] = (
+                            "Provider returned 404 during creation lookup, but authoritative absence "
+                            "is not guaranteed (possible eventual consistency); local hold preserved."
+                        )
+                        comp["updated_at"] = utcnow().isoformat()
+                        u_cfg = dict(locked_exec.context_payload or {})
+                        u_comps = dict(u_cfg.get("reservation_compensations") or {})
+                        u_comps[rid_str] = comp
+                        u_cfg["reservation_compensations"] = u_comps
+                        if not is_multiline_mode:
+                            u_cfg["compensation_state"] = "needs_human_intervention"
+                            locked_exec.status = "needs_human_intervention"
+                            locked_exec.error_message = comp["failure_reason"]
+                        locked_exec.context_payload = u_cfg
+                        record_audit_event(
+                            db,
+                            organization_id=ctx.organization_id,
+                            actor_user_id=ctx.user_id,
+                            connection_id=inv_conn_id,
+                            workflow_execution_id=locked_exec.id,
+                            correlation_id=locked_exec.correlation_id,
+                            operation="workflow.compensate.recovery",
+                            result="failure",
+                            error_category="reconciliation_required",
+                            message=comp["failure_reason"],
+                            details={"reservation_id": rid_str},
+                        )
+                        db.commit()
+                        res_comps[rid_str] = comp
+                        if not is_multiline_mode:
+                            raise RCHError(
+                                status_code=409,
+                                error_category="reconciliation_required",
+                                code="reconciliation_required",
+                                message=comp["failure_reason"],
+                            )
+                        continue
+
+                    # Authoritative 404 confirmed absent -> release local hold in Stage 3
+                    comp["creation_outcome"] = "failed"
+                    comp["compensation_state"] = "needs_local_release"
+                    comp["last_reconciliation_result"] = "creation_absent"
+                    comp["updated_at"] = utcnow().isoformat()
+                    u_cfg = dict(locked_exec.context_payload or {})
+                    u_comps = dict(u_cfg.get("reservation_compensations") or {})
+                    u_comps[rid_str] = comp
+                    u_cfg["reservation_compensations"] = u_comps
+                    locked_exec.context_payload = u_cfg
+                    record_audit_event(
+                        db,
+                        organization_id=ctx.organization_id,
+                        actor_user_id=ctx.user_id,
+                        connection_id=inv_conn_id,
+                        workflow_execution_id=locked_exec.id,
+                        correlation_id=locked_exec.correlation_id,
+                        operation="workflow.compensate.recovery",
+                        result="success",
+                        message=f"Provider lookup confirmed uncertain creation '{creation_idem}' was never created; scheduling local hold release.",
+                        details={"reservation_id": rid_str},
+                    )
+                    db.commit()
+                    res_comps[rid_str] = comp
+                    continue
+
+                # Creation lookup failed/timed out -> preserve local hold
                 locked_exec = db.execute(
                     select(WorkflowExecution)
                     .where(
@@ -1443,19 +2055,27 @@ def compensate_workflow(
                 locked_res = db.execute(
                     select(Reservation)
                     .where(
-                        Reservation.id == uuid.UUID(res_id_str),
+                        Reservation.id == res_uuid,
                         Reservation.organization_id == ctx.organization_id,
                     )
                     .with_for_update()
                 ).scalar_one()
-                err_cfg = dict(locked_exec.context_payload or {})
-                err_cfg["compensation_state"] = "uncertain"
-                locked_exec.context_payload = err_cfg
-                locked_exec.status = "uncertain_outcome"
-                locked_exec.error_message = (
-                    f"Compensation recovery lookup failed ({exc.code}); local inventory hold preserved."
-                )
                 locked_res.status = "uncertain"
+                comp["compensation_state"] = "uncertain"
+                comp["last_reconciliation_result"] = "creation_lookup_failed"
+                comp["failure_reason"] = exc.message
+                comp["updated_at"] = utcnow().isoformat()
+                u_cfg = dict(locked_exec.context_payload or {})
+                u_comps = dict(u_cfg.get("reservation_compensations") or {})
+                u_comps[rid_str] = comp
+                u_cfg["reservation_compensations"] = u_comps
+                if not is_multiline_mode:
+                    u_cfg["compensation_state"] = "uncertain"
+                    locked_exec.status = "uncertain_outcome"
+                    locked_exec.error_message = (
+                        f"Creation recovery lookup failed ({exc.code}); local inventory hold preserved."
+                    )
+                locked_exec.context_payload = u_cfg
                 record_audit_event(
                     db,
                     organization_id=ctx.organization_id,
@@ -1466,12 +2086,227 @@ def compensate_workflow(
                     operation="workflow.compensate.recovery",
                     result="failure",
                     error_category=exc.error_category,
-                    message=locked_exec.error_message,
+                    message=f"Creation lookup failed for reservation '{rid_str}': {exc.message}",
                 )
                 db.commit()
-                raise
+                res_comps[rid_str] = comp
+                if not is_multiline_mode:
+                    raise
+                continue
 
-        if lookup_confirmed_absent:
+        # Step B: Provider Lookup Probe for stale/uncertain release
+        if item["needs_recovery_lookup"]:
+            lookup_confirmed_absent = False
+            try:
+                probe = execute_connection_request(
+                    db,
+                    ctx,
+                    inv_conn_id,
+                    ExecuteRequestInput(
+                        resource_name=reconcile_res_name,
+                        path_params={"ext_id": ext_ref},
+                    ),
+                )
+                probe_status = (
+                    str(probe.data.get("status", "")).lower() if isinstance(probe.data, dict) else ""
+                )
+                if probe_status in ("released", "cancelled", "canceled", "deleted"):
+                    lookup_confirmed_absent = True
+                else:
+                    comp["last_reconciliation_result"] = "confirmed_active"
+                    comp["updated_at"] = utcnow().isoformat()
+                    record_audit_event(
+                        db,
+                        organization_id=ctx.organization_id,
+                        actor_user_id=ctx.user_id,
+                        connection_id=inv_conn_id,
+                        workflow_execution_id=execution_id,
+                        correlation_id=ctx.correlation_id,
+                        operation="workflow.compensate.recovery",
+                        result="success",
+                        message=f"Provider lookup confirmed reservation '{ext_ref}' still exists; retrying DELETE.",
+                        details={"reservation_id": rid_str},
+                    )
+                    db.commit()
+            except RCHError as exc:
+                if exc.status_code == 404 or exc.details.get("upstream_status") == 404:
+                    lookup_confirmed_absent = True
+                else:
+                    locked_exec = db.execute(
+                        select(WorkflowExecution)
+                        .where(
+                            WorkflowExecution.id == execution_id,
+                            WorkflowExecution.organization_id == ctx.organization_id,
+                        )
+                        .with_for_update()
+                    ).scalar_one()
+                    locked_res = db.execute(
+                        select(Reservation)
+                        .where(
+                            Reservation.id == res_uuid,
+                            Reservation.organization_id == ctx.organization_id,
+                        )
+                        .with_for_update()
+                    ).scalar_one()
+                    locked_res.status = "uncertain"
+                    comp["compensation_state"] = "uncertain"
+                    comp["last_reconciliation_result"] = "lookup_failed"
+                    comp["failure_reason"] = exc.message
+                    comp["updated_at"] = utcnow().isoformat()
+                    u_cfg = dict(locked_exec.context_payload or {})
+                    u_comps = dict(u_cfg.get("reservation_compensations") or {})
+                    u_comps[rid_str] = comp
+                    u_cfg["reservation_compensations"] = u_comps
+                    if not is_multiline_mode:
+                        u_cfg["compensation_state"] = "uncertain"
+                        locked_exec.status = "uncertain_outcome"
+                        locked_exec.error_message = (
+                            f"Compensation recovery lookup failed ({exc.code}); local inventory hold preserved."
+                        )
+                    locked_exec.context_payload = u_cfg
+                    record_audit_event(
+                        db,
+                        organization_id=ctx.organization_id,
+                        actor_user_id=ctx.user_id,
+                        connection_id=inv_conn_id,
+                        workflow_execution_id=locked_exec.id,
+                        correlation_id=locked_exec.correlation_id,
+                        operation="workflow.compensate.recovery",
+                        result="failure",
+                        error_category=exc.error_category,
+                        message=f"Compensation recovery lookup failed ({exc.code}) for reservation '{rid_str}'.",
+                    )
+                    db.commit()
+                    res_comps[rid_str] = comp
+                    if not is_multiline_mode:
+                        raise
+                    continue
+
+            if lookup_confirmed_absent:
+                locked_exec = db.execute(
+                    select(WorkflowExecution)
+                    .where(
+                        WorkflowExecution.id == execution_id,
+                        WorkflowExecution.organization_id == ctx.organization_id,
+                    )
+                    .with_for_update()
+                ).scalar_one()
+                now_iso = utcnow().isoformat()
+                comp["compensation_state"] = "external_released"
+                comp["external_released_at"] = now_iso
+                comp["last_reconciliation_result"] = "confirmed_absent"
+                comp["failure_reason"] = None
+                comp["updated_at"] = now_iso
+                rec_cfg = dict(locked_exec.context_payload or {})
+                u_comps = dict(rec_cfg.get("reservation_compensations") or {})
+                u_comps[rid_str] = comp
+                rec_cfg["reservation_compensations"] = u_comps
+                if not is_multiline_mode:
+                    rec_cfg["compensation_state"] = "external_released"
+                    rec_cfg["external_released_at"] = now_iso
+                locked_exec.context_payload = rec_cfg
+                record_audit_event(
+                    db,
+                    organization_id=ctx.organization_id,
+                    actor_user_id=ctx.user_id,
+                    connection_id=inv_conn_id,
+                    workflow_execution_id=locked_exec.id,
+                    correlation_id=locked_exec.correlation_id,
+                    operation="workflow.compensate.recovery",
+                    result="success",
+                    message=f"Provider lookup confirmed reservation '{ext_ref}' is absent/released; skipping duplicate DELETE.",
+                    details={"reservation_id": rid_str},
+                )
+                db.commit()
+                res_comps[rid_str] = comp
+                skip_delete = True
+
+        # Step C: Execute external DELETE outside DB row locks
+        if not skip_delete and ext_ref:
+            try:
+                execute_connection_request(
+                    db,
+                    ctx,
+                    inv_conn_id,
+                    ExecuteRequestInput(
+                        resource_name=delete_res_name,
+                        path_params={"ext_id": ext_ref},
+                        idempotency_key=comp_idem_key,
+                    ),
+                )
+            except RCHError as exc:
+                is_uncertain = exc.error_category in UNCERTAIN_WRITE_CATEGORIES and (
+                    exc.details.get("upstream_status") in (504, 503, None)
+                )
+                locked_exec = db.execute(
+                    select(WorkflowExecution)
+                    .where(
+                        WorkflowExecution.id == execution_id,
+                        WorkflowExecution.organization_id == ctx.organization_id,
+                    )
+                    .with_for_update()
+                ).scalar_one()
+                locked_res = db.execute(
+                    select(Reservation)
+                    .where(
+                        Reservation.id == res_uuid,
+                        Reservation.organization_id == ctx.organization_id,
+                    )
+                    .with_for_update()
+                ).scalar_one()
+                err_cfg = dict(locked_exec.context_payload or {})
+                if is_uncertain:
+                    comp["compensation_state"] = "uncertain"
+                    locked_res.status = "uncertain"
+                    single_state = "uncertain"
+                    single_exec_status = "uncertain_outcome"
+                    single_msg = (
+                        "External reservation release ended with an uncertain outcome; "
+                        "local inventory hold preserved pending reconciliation."
+                    )
+                else:
+                    comp["compensation_state"] = "needs_human_intervention" if is_multiline_mode else "failed"
+                    single_state = "failed"
+                    single_exec_status = "needs_human_intervention"
+                    single_msg = f"External reservation release failed: {exc.message}"
+                comp["failure_reason"] = exc.message
+                comp["updated_at"] = utcnow().isoformat()
+                u_comps = dict(err_cfg.get("reservation_compensations") or {})
+                u_comps[rid_str] = comp
+                err_cfg["reservation_compensations"] = u_comps
+                if err_cfg.get("line_reservations"):
+                    err_cfg["line_reservations"] = _sync_line_plans_from_comps(
+                        list(err_cfg["line_reservations"]), u_comps
+                    )
+                if not is_multiline_mode:
+                    err_cfg["compensation_state"] = single_state
+                    locked_exec.status = single_exec_status
+                    locked_exec.error_message = single_msg
+                locked_exec.context_payload = err_cfg
+                record_audit_event(
+                    db,
+                    organization_id=ctx.organization_id,
+                    actor_user_id=ctx.user_id,
+                    connection_id=inv_conn_id,
+                    workflow_execution_id=locked_exec.id,
+                    correlation_id=locked_exec.correlation_id,
+                    operation="workflow.compensate",
+                    result="failure",
+                    error_category=exc.error_category,
+                    message=single_msg,
+                    details={
+                        "reservation_id": rid_str,
+                        "compensation_state": comp["compensation_state"],
+                        "idempotency_key": comp_idem_key,
+                    },
+                )
+                db.commit()
+                res_comps[rid_str] = comp
+                if not is_multiline_mode:
+                    raise
+                continue
+
+            # Persist external_released durably before Stage 3 so a Stage 3 failure never re-fires DELETE
             locked_exec = db.execute(
                 select(WorkflowExecution)
                 .where(
@@ -1480,103 +2315,21 @@ def compensate_workflow(
                 )
                 .with_for_update()
             ).scalar_one()
-            rec_cfg = dict(locked_exec.context_payload or {})
-            rec_cfg["compensation_state"] = "external_released"
-            rec_cfg["external_released_at"] = utcnow().isoformat()
-            locked_exec.context_payload = rec_cfg
-            record_audit_event(
-                db,
-                organization_id=ctx.organization_id,
-                actor_user_id=ctx.user_id,
-                connection_id=inv_conn_id,
-                workflow_execution_id=locked_exec.id,
-                correlation_id=locked_exec.correlation_id,
-                operation="workflow.compensate.recovery",
-                result="success",
-                message=f"Provider lookup confirmed reservation '{ext_res_ref}' is absent/released; skipping duplicate DELETE.",
-            )
+            now_iso = utcnow().isoformat()
+            comp["compensation_state"] = "external_released"
+            comp["external_released_at"] = now_iso
+            comp["failure_reason"] = None
+            comp["updated_at"] = now_iso
+            stage2_cfg = dict(locked_exec.context_payload or {})
+            u_comps = dict(stage2_cfg.get("reservation_compensations") or {})
+            u_comps[rid_str] = comp
+            stage2_cfg["reservation_compensations"] = u_comps
+            if not is_multiline_mode:
+                stage2_cfg["compensation_state"] = "external_released"
+                stage2_cfg["external_released_at"] = now_iso
+            locked_exec.context_payload = stage2_cfg
             db.commit()
-            already_external_released = True
-
-    # ------------------------------------------------------------------
-    # Stage 2 — External release (outside DB row locks)
-    # ------------------------------------------------------------------
-    if not already_external_released:
-        try:
-            execute_connection_request(
-                db,
-                ctx,
-                inv_conn_id,
-                ExecuteRequestInput(
-                    resource_name=cfg["reservation_delete_resource_name"],
-                    path_params={"ext_id": ext_res_ref},
-                    idempotency_key=comp_idem_key,
-                ),
-            )
-        except RCHError as exc:
-            is_uncertain = exc.error_category in UNCERTAIN_WRITE_CATEGORIES and (
-                exc.details.get("upstream_status") in (504, 503, None)
-            )
-            locked_exec = db.execute(
-                select(WorkflowExecution)
-                .where(
-                    WorkflowExecution.id == execution_id,
-                    WorkflowExecution.organization_id == ctx.organization_id,
-                )
-                .with_for_update()
-            ).scalar_one()
-            locked_res = db.execute(
-                select(Reservation)
-                .where(
-                    Reservation.id == uuid.UUID(res_id_str),
-                    Reservation.organization_id == ctx.organization_id,
-                )
-                .with_for_update()
-            ).scalar_one()
-            err_cfg = dict(locked_exec.context_payload or {})
-            if is_uncertain:
-                err_cfg["compensation_state"] = "uncertain"
-                locked_exec.status = "uncertain_outcome"
-                locked_exec.error_message = (
-                    "External reservation release ended with an uncertain outcome; "
-                    "local inventory hold preserved pending reconciliation."
-                )
-                locked_res.status = "uncertain"
-            else:
-                err_cfg["compensation_state"] = "failed"
-                locked_exec.status = "needs_human_intervention"
-                locked_exec.error_message = f"External reservation release failed: {exc.message}"
-            locked_exec.context_payload = err_cfg
-            record_audit_event(
-                db,
-                organization_id=ctx.organization_id,
-                actor_user_id=ctx.user_id,
-                connection_id=inv_conn_id,
-                workflow_execution_id=locked_exec.id,
-                correlation_id=locked_exec.correlation_id,
-                operation="workflow.compensate",
-                result="failure",
-                error_category=exc.error_category,
-                message=locked_exec.error_message,
-                details={"compensation_state": err_cfg["compensation_state"], "idempotency_key": comp_idem_key},
-            )
-            db.commit()
-            raise
-
-        # Persist external_released durably before Stage 3 so a Stage 3 failure never re-fires DELETE
-        locked_exec = db.execute(
-            select(WorkflowExecution)
-            .where(
-                WorkflowExecution.id == execution_id,
-                WorkflowExecution.organization_id == ctx.organization_id,
-            )
-            .with_for_update()
-        ).scalar_one()
-        stage2_cfg = dict(locked_exec.context_payload or {})
-        stage2_cfg["compensation_state"] = "external_released"
-        stage2_cfg["external_released_at"] = utcnow().isoformat()
-        locked_exec.context_payload = stage2_cfg
-        db.commit()
+            res_comps[rid_str] = comp
 
     # ------------------------------------------------------------------
     # Stage 3 — Local finalization (atomic transaction, deterministic locks)
@@ -1594,70 +2347,169 @@ def compensate_workflow(
         db.commit()
         return _serialize_execution(db, execution)
 
-    reservation = db.execute(
-        select(Reservation)
-        .where(
-            Reservation.id == uuid.UUID(res_id_str),
-            Reservation.organization_id == ctx.organization_id,
-        )
-        .with_for_update()
-    ).scalar_one()
+    res_comps = dict(final_cfg.get("reservation_compensations") or res_comps)
+    finalize_ids = [
+        uuid.UUID(rid)
+        for rid, comp in res_comps.items()
+        if comp.get("compensation_state") in ("external_released", "needs_local_release")
+    ]
 
-    balance = db.execute(
-        select(InventoryBalance)
-        .where(
-            InventoryBalance.organization_id == ctx.organization_id,
-            InventoryBalance.product_id == reservation.product_id,
-            InventoryBalance.location_id == reservation.location_id,
-        )
-        .with_for_update()
-    ).scalar_one_or_none()
-    if balance is None:
-        final_cfg["compensation_state"] = "needs_human_intervention"
-        execution.context_payload = final_cfg
-        execution.status = "needs_human_intervention"
-        execution.error_message = (
-            f"InventoryBalance missing for product '{reservation.product_id}' at location "
-            f"'{reservation.location_id}' during compensation."
-        )
-        record_audit_event(
-            db,
-            organization_id=ctx.organization_id,
-            actor_user_id=ctx.user_id,
-            connection_id=inv_conn_id,
-            workflow_execution_id=execution.id,
-            correlation_id=execution.correlation_id,
-            operation="workflow.compensate",
-            result="failure",
-            error_category="inventory_reconciliation_error",
-            message=execution.error_message,
-        )
-        db.commit()
-        raise RCHError(
-            status_code=409,
-            error_category="inventory_reconciliation_error",
-            code="inventory_balance_missing",
-            message=execution.error_message,
-        )
-
-    existing_movement = db.execute(
-        select(StockMovement).where(
-            StockMovement.organization_id == ctx.organization_id,
-            StockMovement.movement_type == "release",
-            StockMovement.reference_type == "reservation",
-            StockMovement.reference_id == str(reservation.id),
-        )
-    ).scalar_one_or_none()
-
-    if existing_movement is None and reservation.status != "released":
-        if balance.reserved_qty < reservation.quantity:
-            final_cfg["compensation_state"] = "needs_human_intervention"
-            execution.context_payload = final_cfg
-            execution.status = "needs_human_intervention"
-            execution.error_message = (
-                f"Inventory accounting inconsistency: cannot release {reservation.quantity} units "
-                f"when InventoryBalance.reserved_qty is {balance.reserved_qty}."
+    if finalize_ids:
+        locked_res_rows = list(
+            db.execute(
+                select(Reservation)
+                .where(
+                    Reservation.id.in_(finalize_ids),
+                    Reservation.organization_id == ctx.organization_id,
+                )
+                .order_by(Reservation.id.asc())
+                .with_for_update()
             )
+            .scalars()
+            .all()
+        )
+        # Lock all needed InventoryBalance rows in deterministic (product_id, location_id) order
+        balance_keys = sorted(
+            {(r.product_id, r.location_id) for r in locked_res_rows},
+            key=lambda k: (str(k[0]), str(k[1])),
+        )
+        locked_balances: dict[tuple[uuid.UUID, uuid.UUID], InventoryBalance | None] = {}
+        for prod_id, loc_id in balance_keys:
+            locked_balances[(prod_id, loc_id)] = db.execute(
+                select(InventoryBalance)
+                .where(
+                    InventoryBalance.organization_id == ctx.organization_id,
+                    InventoryBalance.product_id == prod_id,
+                    InventoryBalance.location_id == loc_id,
+                )
+                .with_for_update()
+            ).scalar_one_or_none()
+
+        for res in locked_res_rows:
+            rid_str = str(res.id)
+            comp = dict(res_comps[rid_str])
+            balance = locked_balances.get((res.product_id, res.location_id))
+            if balance is None:
+                comp["compensation_state"] = "needs_human_intervention"
+                comp["failure_reason"] = (
+                    f"InventoryBalance missing for product '{res.product_id}' at location '{res.location_id}'."
+                )
+                comp["updated_at"] = utcnow().isoformat()
+                res_comps[rid_str] = comp
+                record_audit_event(
+                    db,
+                    organization_id=ctx.organization_id,
+                    actor_user_id=ctx.user_id,
+                    connection_id=inv_conn_id,
+                    workflow_execution_id=execution.id,
+                    correlation_id=execution.correlation_id,
+                    operation="workflow.compensate",
+                    result="failure",
+                    error_category="inventory_reconciliation_error",
+                    message=comp["failure_reason"],
+                    details={"reservation_id": rid_str},
+                )
+                if not is_multiline_mode:
+                    final_cfg["compensation_state"] = "needs_human_intervention"
+                    final_cfg["reservation_compensations"] = res_comps
+                    execution.context_payload = final_cfg
+                    execution.status = "needs_human_intervention"
+                    execution.error_message = comp["failure_reason"]
+                    db.commit()
+                    raise RCHError(
+                        status_code=409,
+                        error_category="inventory_reconciliation_error",
+                        code="inventory_balance_missing",
+                        message=comp["failure_reason"],
+                    )
+                continue
+
+            existing_movement = db.execute(
+                select(StockMovement).where(
+                    StockMovement.organization_id == ctx.organization_id,
+                    StockMovement.movement_type == "release",
+                    StockMovement.reference_type == "reservation",
+                    StockMovement.reference_id == rid_str,
+                )
+            ).scalar_one_or_none()
+
+            is_creation_absent_release = comp.get("compensation_state") == "needs_local_release"
+            if existing_movement is None and res.status not in ("released", "failed"):
+                if balance.reserved_qty < res.quantity:
+                    comp["compensation_state"] = "needs_human_intervention"
+                    comp["failure_reason"] = (
+                        f"Inventory accounting inconsistency: cannot release {res.quantity} units "
+                        f"when InventoryBalance.reserved_qty is {balance.reserved_qty}."
+                    )
+                    comp["updated_at"] = utcnow().isoformat()
+                    res_comps[rid_str] = comp
+                    record_audit_event(
+                        db,
+                        organization_id=ctx.organization_id,
+                        actor_user_id=ctx.user_id,
+                        connection_id=inv_conn_id,
+                        workflow_execution_id=execution.id,
+                        correlation_id=execution.correlation_id,
+                        operation="workflow.compensate",
+                        result="failure",
+                        error_category="inventory_reconciliation_error",
+                        message=comp["failure_reason"],
+                        details={"reservation_id": rid_str},
+                    )
+                    if not is_multiline_mode:
+                        final_cfg["compensation_state"] = "needs_human_intervention"
+                        final_cfg["reservation_compensations"] = res_comps
+                        execution.context_payload = final_cfg
+                        execution.status = "needs_human_intervention"
+                        execution.error_message = comp["failure_reason"]
+                        db.commit()
+                        raise RCHError(
+                            status_code=409,
+                            error_category="inventory_reconciliation_error",
+                            code="inventory_reserved_qty_underflow",
+                            message=comp["failure_reason"],
+                        )
+                    continue
+
+                new_reserved = balance.reserved_qty - res.quantity
+                new_available = balance.on_hand_qty - new_reserved
+                if new_available < 0:
+                    raise RCHError(
+                        status_code=409,
+                        error_category="inventory_reconciliation_error",
+                        code="inventory_available_qty_negative",
+                        message="Recalculated available_qty would be negative during compensation.",
+                    )
+
+                balance.reserved_qty = new_reserved
+                balance.available_qty = new_available
+                balance.as_of_timestamp = utcnow()
+                if not is_creation_absent_release:
+                    db.add(
+                        StockMovement(
+                            organization_id=ctx.organization_id,
+                            product_id=balance.product_id,
+                            location_id=balance.location_id,
+                            movement_type="release",
+                            quantity_delta=res.quantity,
+                            reference_type="reservation",
+                            reference_id=rid_str,
+                            schema_version=CANONICAL_SCHEMA_VERSION,
+                        )
+                    )
+
+            now_iso = utcnow().isoformat()
+            if is_creation_absent_release:
+                res.status = "failed"
+                comp["compensation_state"] = "not_required"
+            else:
+                res.status = "released"
+                comp["compensation_state"] = "completed"
+            comp["compensation_completed_at"] = now_iso
+            comp["failure_reason"] = None
+            comp["updated_at"] = now_iso
+            res_comps[rid_str] = comp
+
             record_audit_event(
                 db,
                 organization_id=ctx.organization_id,
@@ -1666,66 +2518,45 @@ def compensate_workflow(
                 workflow_execution_id=execution.id,
                 correlation_id=execution.correlation_id,
                 operation="workflow.compensate",
-                result="failure",
-                error_category="inventory_reconciliation_error",
-                message=execution.error_message,
-            )
-            db.commit()
-            raise RCHError(
-                status_code=409,
-                error_category="inventory_reconciliation_error",
-                code="inventory_reserved_qty_underflow",
-                message=execution.error_message,
+                result="success",
+                message=(
+                    f"Compensated reservation '{comp.get('external_reservation_ref') or rid_str}' "
+                    f"and restored {res.quantity} units."
+                ),
+                details={"reservation_id": rid_str, "released_qty": float(res.quantity)},
             )
 
-        new_reserved = balance.reserved_qty - reservation.quantity
-        new_available = balance.on_hand_qty - new_reserved
-        if new_available < 0:
-            raise RCHError(
-                status_code=409,
-                error_category="inventory_reconciliation_error",
-                code="inventory_available_qty_negative",
-                message="Recalculated available_qty would be negative during compensation.",
-            )
-
-        balance.reserved_qty = new_reserved
-        balance.available_qty = new_available
-        balance.as_of_timestamp = utcnow()
-        db.add(
-            StockMovement(
-                organization_id=ctx.organization_id,
-                product_id=balance.product_id,
-                location_id=balance.location_id,
-                movement_type="release",
-                quantity_delta=reservation.quantity,
-                reference_type="reservation",
-                reference_id=str(reservation.id),
-                schema_version=CANONICAL_SCHEMA_VERSION,
-            )
+    # Derive workflow-level status from all reservation outcomes
+    wf_status, top_comp_state = _derive_workflow_comp_summary(res_comps)
+    final_cfg["reservation_compensations"] = res_comps
+    final_cfg["compensation_state"] = top_comp_state
+    if final_cfg.get("line_reservations"):
+        final_cfg["line_reservations"] = _sync_line_plans_from_comps(
+            list(final_cfg["line_reservations"]), res_comps
         )
 
-    reservation.status = "released"
-    step1 = _get_step(db, execution.id, 1)
-    step1.status = "compensated"
-    execution.status = "compensated"
-    execution.completed_at = utcnow()
-    execution.error_message = None
-    final_cfg["compensation_state"] = "completed"
-    final_cfg["compensation_completed_at"] = utcnow().isoformat()
-    execution.context_payload = final_cfg
+    if wf_status == "compensated":
+        step1 = _get_step(db, execution.id, 1)
+        step1.status = "compensated"
+        execution.status = "compensated"
+        execution.completed_at = execution.completed_at or utcnow()
+        execution.error_message = None
+        final_cfg["compensation_completed_at"] = utcnow().isoformat()
+    elif wf_status == "uncertain_outcome":
+        execution.status = "uncertain_outcome"
+        execution.error_message = (
+            "One or more reservations have an uncertain compensation outcome; "
+            "local inventory holds preserved pending reconciliation."
+        )
+    elif wf_status == "needs_human_intervention":
+        execution.status = "needs_human_intervention"
+        execution.error_message = (
+            "One or more reservations require human intervention during compensation."
+        )
+    else:
+        execution.status = wf_status
 
-    record_audit_event(
-        db,
-        organization_id=ctx.organization_id,
-        actor_user_id=ctx.user_id,
-        connection_id=inv_conn_id,
-        workflow_execution_id=execution.id,
-        correlation_id=execution.correlation_id,
-        operation="workflow.compensate",
-        result="success",
-        message=f"Compensated external reservation '{ext_res_ref}' and restored {reservation.quantity} units.",
-        details={"reservation_id": str(reservation.id), "released_qty": float(reservation.quantity)},
-    )
+    execution.context_payload = final_cfg
     db.commit()
     return _serialize_execution(db, execution)
 

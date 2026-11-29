@@ -37,6 +37,7 @@ from app.modules.canonical_model.models import (
     PurchaseOrderLine,
     PurchaseOrderReference,
     SalesOrder,
+    SalesOrderLine,
     Vendor,
 )
 from app.modules.connector_registry.models import ConnectorManifest
@@ -958,6 +959,198 @@ def _upsert_canonical_from_mapped(
             if applied:
                 order.provenance = provenance
         entity_id = order.id
+
+    elif entity_type == "sales_order_line":
+        so_id: uuid.UUID | None = None
+        so_uuid_raw = canonical_data.get("sales_order_id")
+        so_ext = canonical_data.get("sales_order_ext_id")
+        order_num = canonical_data.get("order_number")
+        if so_uuid_raw:
+            parsed_so_id = _parse_uuid_or_none(so_uuid_raw)
+            if parsed_so_id is None:
+                raise RCHError(
+                    status_code=422,
+                    error_category="validation_error",
+                    code="invalid_sales_order_id",
+                    message=f"Invalid sales_order_id '{so_uuid_raw}'.",
+                )
+            so_row = db.execute(
+                select(SalesOrder).where(
+                    SalesOrder.id == parsed_so_id,
+                    SalesOrder.organization_id == org_id,
+                )
+            ).scalar_one_or_none()
+            if so_row is not None:
+                so_id = so_row.id
+        if so_id is None and so_ext:
+            so_link = db.execute(
+                select(ExternalRecordLink).where(
+                    ExternalRecordLink.organization_id == org_id,
+                    ExternalRecordLink.connection_id == event.connection_id,
+                    ExternalRecordLink.canonical_entity_type == "sales_order",
+                    ExternalRecordLink.external_record_id == str(so_ext),
+                )
+            ).scalar_one_or_none()
+            if so_link is not None:
+                so_id = so_link.canonical_entity_id
+        if so_id is None and order_num:
+            so_row = db.execute(
+                select(SalesOrder).where(
+                    SalesOrder.organization_id == org_id,
+                    SalesOrder.order_number == str(order_num),
+                )
+            ).scalar_one_or_none()
+            if so_row is not None:
+                so_id = so_row.id
+        if so_id is None:
+            raise RCHError(
+                status_code=422,
+                error_category="validation_error",
+                code="unresolved_parent_sales_order",
+                message="Cannot materialize sales_order_line: parent SalesOrder could not be resolved within organization.",
+            )
+
+        qty_raw = canonical_data.get("quantity")
+        price_raw = canonical_data.get("unit_price")
+        if qty_raw is None:
+            raise RCHError(
+                status_code=422,
+                error_category="validation_error",
+                code="invalid_line_quantity",
+                message="SalesOrderLine quantity is required.",
+            )
+        if price_raw is None:
+            raise RCHError(
+                status_code=422,
+                error_category="validation_error",
+                code="invalid_line_unit_price",
+                message="SalesOrderLine unit_price is required.",
+            )
+        qty = Decimal(str(qty_raw))
+        u_price = Decimal(str(price_raw))
+        if qty <= 0:
+            raise RCHError(
+                status_code=422,
+                error_category="validation_error",
+                code="invalid_line_quantity",
+                message=f"SalesOrderLine quantity must be positive (got {qty}).",
+            )
+        if u_price < 0:
+            raise RCHError(
+                status_code=422,
+                error_category="validation_error",
+                code="invalid_line_unit_price",
+                message=f"SalesOrderLine unit_price must be non-negative (got {u_price}).",
+            )
+
+        line_num = canonical_data.get("line_number")
+        if line_num is not None and int(line_num) < 1:
+            raise RCHError(
+                status_code=422,
+                error_category="validation_error",
+                code="invalid_line_number",
+                message=f"SalesOrderLine line_number must be >= 1 (got {line_num}).",
+            )
+
+        unresolved_sol: dict[str, Any] = dict(unknown_fields)
+        prod_id: uuid.UUID | None = None
+        prod_ext = canonical_data.get("product_ext_id")
+        sku = str(canonical_data["sku"]).strip()
+        if prod_ext:
+            prod_link = db.execute(
+                select(ExternalRecordLink).where(
+                    ExternalRecordLink.organization_id == org_id,
+                    ExternalRecordLink.connection_id == event.connection_id,
+                    ExternalRecordLink.canonical_entity_type == "product",
+                    ExternalRecordLink.external_record_id == str(prod_ext),
+                )
+            ).scalar_one_or_none()
+            if prod_link is not None:
+                prod_id = prod_link.canonical_entity_id
+            else:
+                parsed_prod_uuid = _parse_uuid_or_none(prod_ext)
+                if parsed_prod_uuid is not None:
+                    prod_row = db.execute(
+                        select(Product).where(
+                            Product.id == parsed_prod_uuid,
+                            Product.organization_id == org_id,
+                        )
+                    ).scalar_one_or_none()
+                    if prod_row is None:
+                        raise RCHError(
+                            status_code=422,
+                            error_category="validation_error",
+                            code="product_not_found",
+                            message=f"Product '{prod_ext}' was not found for this organization.",
+                        )
+                    prod_id = prod_row.id
+
+        if prod_id is None and sku:
+            prod = db.execute(
+                select(Product).where(
+                    Product.organization_id == org_id,
+                    func.upper(func.trim(Product.sku)) == sku.upper(),
+                )
+            ).scalar_one_or_none()
+            if prod is not None:
+                prod_id = prod.id
+            else:
+                unresolved_sol["unresolved_product_sku"] = sku
+
+        sol = (
+            db.execute(
+                select(SalesOrderLine).where(
+                    SalesOrderLine.id == link.canonical_entity_id,
+                    SalesOrderLine.organization_id == org_id,
+                )
+            ).scalar_one_or_none()
+            if link
+            else None
+        )
+        if sol is None and line_num is not None:
+            sol = db.execute(
+                select(SalesOrderLine).where(
+                    SalesOrderLine.organization_id == org_id,
+                    SalesOrderLine.sales_order_id == so_id,
+                    SalesOrderLine.line_number == int(line_num),
+                )
+            ).scalar_one_or_none()
+
+        if sol is None:
+            sol = SalesOrderLine(
+                organization_id=org_id,
+                sales_order_id=so_id,
+                line_number=int(line_num) if line_num is not None else None,
+                product_id=prod_id,
+                sku=sku,
+                uom=canonical_data.get("uom"),
+                quantity=qty,
+                unit_price=u_price,
+                schema_version=CANONICAL_SCHEMA_VERSION,
+                provenance=provenance,
+                extensions=extensions,
+                unknown_fields=unresolved_sol,
+            )
+            db.add(sol)
+            db.flush()
+        else:
+            applied = _apply_owned_fields(
+                db,
+                org_id=org_id,
+                entity_type="sales_order_line",
+                obj=sol,
+                event=event,
+                updates={
+                    "quantity": qty,
+                    "unit_price": u_price,
+                    "uom": canonical_data.get("uom"),
+                },
+                numeric_fields=frozenset({"quantity", "unit_price"}),
+            )
+            if applied:
+                sol.provenance = provenance
+                sol.unknown_fields = {**sol.unknown_fields, **unresolved_sol}
+        entity_id = sol.id
 
     elif entity_type == "vendor":
         res = resolve_vendor_identity(

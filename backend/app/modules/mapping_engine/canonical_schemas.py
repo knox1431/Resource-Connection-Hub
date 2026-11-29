@@ -62,6 +62,20 @@ CANONICAL_ENTITY_SCHEMAS: dict[str, dict[str, Any]] = {
             "currency": {"type": "string", "required": False, "aliases": ["currency_code"]},
         },
     },
+    "sales_order_line": {
+        "high_impact": True,
+        "fields": {
+            "sales_order_ext_id": {"type": "string", "required": False, "aliases": ["deal_id", "order_id", "parent"]},
+            "order_number": {"type": "string", "required": False, "aliases": ["sales_order_number", "dealname"]},
+            "sales_order_id": {"type": "string", "required": False, "aliases": []},
+            "product_ext_id": {"type": "string", "required": False, "aliases": ["hs_product_id", "product_id"]},
+            "sku": {"type": "string", "required": True, "aliases": ["hs_sku", "item_code", "product_code"]},
+            "quantity": {"type": "number", "required": True, "aliases": ["qty", "ordered_qty"]},
+            "unit_price": {"type": "number", "required": True, "aliases": ["price", "rate"]},
+            "line_number": {"type": "integer", "required": False, "aliases": ["line_no", "position"]},
+            "uom": {"type": "string", "required": False, "aliases": ["unit", "product_uom"]},
+        },
+    },
     "vendor": {
         "high_impact": False,
         "fields": {
