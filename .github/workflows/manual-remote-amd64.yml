@@ -1,0 +1,55 @@
+name: One-time manual AMD64 image build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out the exact approved source commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 1b52f7855b85aa34c70ccb33447b5102d4fcb837
+          persist-credentials: false
+
+      - name: Verify source SHA and AMD64 runner
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "1b52f7855b85aa34c70ccb33447b5102d4fcb837"
+          test "$(uname -m)" = "x86_64"
+          docker buildx version
+
+      - name: Sign in to GHCR using the job token
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Build and push AMD64 image
+        shell: bash
+        run: |
+          docker buildx build \
+            --platform linux/amd64 \
+            --file backend/Dockerfile \
+            --tag ghcr.io/knox1431/resource-connection-hub:manual-1b52f7855b85aa34c70ccb33447b5102d4fcb837 \
+            --provenance=false \
+            --push \
+            --metadata-file "$RUNNER_TEMP/build-metadata.json" \
+            backend
+
+      - name: Independently resolve and verify registry digest
+        shell: bash
+        run: |
+          image=ghcr.io/knox1431/resource-connection-hub:manual-1b52f7855b85aa34c70ccb33447b5102d4fcb837
+          docker buildx imagetools inspect "$image" --raw > "$RUNNER_TEMP/registry-manifest.json"
+          expected="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["containerimage.digest"])' "$RUNNER_TEMP/build-metadata.json")"
+          actual="sha256:$(sha256sum "$RUNNER_TEMP/registry-manifest.json" | cut -d ' ' -f 1)"
+          [[ "$actual" =~ ^sha256:[0-9a-f]{64}$ ]]
+          test "$actual" = "$expected"
+          printf 'Verified immutable image digest: %s\n' "$actual"
