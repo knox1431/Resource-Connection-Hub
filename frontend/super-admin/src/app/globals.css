@@ -1,0 +1,453 @@
+:root {
+  --font-sans: system-ui;
+  --font-mono: ui-monospace;
+}
+*, *::before, *::after { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  background-color: #0b0f19;
+  color: #f8fafc;
+  font-family: var(--font-sans), -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+code, pre, .oswar-mono {
+  font-family: var(--font-mono), ui-monospace, SFMono-Regular, monospace;
+}
+/* OSWAR Teck Industrial Command Center — Scoped strictly to /super-admin */
+
+.oswar-shell {
+  --oswar-bg: #0b0f19;
+  --oswar-surface: #111827;
+  --oswar-surface-2: #161f30;
+  --oswar-border: #1f2937;
+  --oswar-border-strong: #334155;
+  --oswar-text: #f8fafc;
+  --oswar-text-muted: #94a3b8;
+  --oswar-accent: #0284c7;
+  --oswar-accent-hover: #0ea5e9;
+  --oswar-amber: #f59e0b;
+  --oswar-green: #10b981;
+  --oswar-red: #ef4444;
+  --oswar-neutral: #64748b;
+
+  min-height: 100vh;
+  background-color: var(--oswar-bg);
+  color: var(--oswar-text);
+  font-variant-numeric: tabular-nums;
+  display: flex;
+  flex-direction: column;
+}
+
+.oswar-header {
+  height: 56px;
+  background-color: var(--oswar-surface);
+  border-bottom: 1px solid var(--oswar-border);
+  padding: 0 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  position: sticky;
+  top: 0;
+  z-index: 30;
+}
+
+.oswar-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.oswar-brand-mark {
+  width: 28px;
+  height: 28px;
+  background-color: var(--oswar-accent);
+  color: #ffffff;
+  font-weight: 700;
+  font-size: 13px;
+  letter-spacing: 0.06em;
+  display: grid;
+  place-items: center;
+  border-radius: 4px;
+}
+
+.oswar-brand-title {
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--oswar-text);
+}
+
+.oswar-env-pill {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  padding: 2px 8px;
+  border-radius: 4px;
+  background-color: var(--oswar-surface-2);
+  border: 1px solid var(--oswar-border-strong);
+  color: var(--oswar-accent-hover);
+}
+
+.oswar-header-meta {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--oswar-text-muted);
+}
+
+.oswar-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.oswar-rail {
+  width: 220px;
+  flex-shrink: 0;
+  background-color: var(--oswar-surface);
+  border-right: 1px solid var(--oswar-border);
+  padding: 16px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.oswar-nav-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 9px 12px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--oswar-text-muted);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.oswar-nav-btn:hover {
+  background-color: var(--oswar-surface-2);
+  color: var(--oswar-text);
+}
+
+.oswar-nav-btn.active {
+  background-color: rgba(2, 132, 199, 0.14);
+  border-color: rgba(14, 165, 233, 0.4);
+  color: #ffffff;
+}
+
+.oswar-main {
+  flex: 1;
+  min-width: 0;
+  padding: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  max-width: 1440px;
+}
+
+.oswar-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(176px, 1fr));
+  gap: 12px;
+}
+
+.oswar-kpi-card {
+  background-color: var(--oswar-surface);
+  border: 1px solid var(--oswar-border);
+  border-radius: 4px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.oswar-kpi-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--oswar-text-muted);
+}
+
+.oswar-kpi-value {
+  font-size: 28px;
+  font-weight: 600;
+  line-height: 1.1;
+  color: var(--oswar-text);
+}
+
+.oswar-panel {
+  background-color: var(--oswar-surface);
+  border: 1px solid var(--oswar-border);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.oswar-panel-header {
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--oswar-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.oswar-panel-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--oswar-text);
+}
+
+.oswar-panel-sub {
+  font-size: 12px;
+  color: var(--oswar-text-muted);
+  margin-top: 2px;
+}
+
+.oswar-health-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 12px;
+  padding: 16px;
+}
+
+.oswar-health-card {
+  background-color: var(--oswar-surface-2);
+  border: 1px solid var(--oswar-border);
+  border-radius: 4px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.oswar-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  padding: 2px 8px;
+  border-radius: 4px;
+  border: 1px solid;
+}
+
+.oswar-status-pill.healthy {
+  color: #34d399;
+  border-color: rgba(16, 185, 129, 0.35);
+  background-color: rgba(16, 185, 129, 0.1);
+}
+
+.oswar-status-pill.degraded {
+  color: #fbbf24;
+  border-color: rgba(245, 158, 11, 0.35);
+  background-color: rgba(245, 158, 11, 0.1);
+}
+
+.oswar-status-pill.unavailable {
+  color: #f87171;
+  border-color: rgba(239, 68, 68, 0.35);
+  background-color: rgba(239, 68, 68, 0.1);
+}
+
+.oswar-status-pill.unknown {
+  color: #94a3b8;
+  border-color: rgba(100, 116, 139, 0.35);
+  background-color: rgba(100, 116, 139, 0.1);
+}
+
+.oswar-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.oswar-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.oswar-table th {
+  text-align: left;
+  padding: 10px 14px;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--oswar-text-muted);
+  border-bottom: 1px solid var(--oswar-border);
+  background-color: var(--oswar-surface-2);
+  white-space: nowrap;
+}
+
+.oswar-table td {
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--oswar-border);
+  color: var(--oswar-text);
+  vertical-align: middle;
+}
+
+.oswar-table tbody tr {
+  cursor: pointer;
+  transition: background-color 0.1s ease;
+}
+
+.oswar-table tbody tr:hover {
+  background-color: rgba(255, 255, 255, 0.03);
+}
+
+.oswar-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  border: 1px solid var(--oswar-border-strong);
+  background-color: var(--oswar-surface-2);
+  color: var(--oswar-text);
+}
+
+.oswar-btn:hover:not(:disabled) {
+  border-color: var(--oswar-accent-hover);
+}
+
+.oswar-btn.primary {
+  background-color: var(--oswar-accent);
+  border-color: var(--oswar-accent);
+  color: #ffffff;
+}
+
+.oswar-btn.primary:hover:not(:disabled) {
+  background-color: var(--oswar-accent-hover);
+}
+
+.oswar-btn.danger {
+  background-color: rgba(239, 68, 68, 0.14);
+  border-color: rgba(239, 68, 68, 0.45);
+  color: #fca5a5;
+}
+
+.oswar-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.oswar-input {
+  background-color: var(--oswar-bg);
+  border: 1px solid var(--oswar-border-strong);
+  border-radius: 4px;
+  color: var(--oswar-text);
+  padding: 6px 10px;
+  font-size: 12px;
+}
+
+.oswar-input:focus {
+  outline: 2px solid var(--oswar-accent);
+  outline-offset: 1px;
+}
+
+.oswar-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background-color: rgba(0, 0, 0, 0.7);
+  display: grid;
+  place-items: center;
+  z-index: 50;
+  padding: 16px;
+}
+
+.oswar-modal {
+  width: 100%;
+  max-width: 440px;
+  background-color: var(--oswar-surface);
+  border: 1px solid var(--oswar-border-strong);
+  border-radius: 4px;
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+@media (max-width: 900px) {
+  .oswar-body {
+    flex-direction: column;
+  }
+  .oswar-rail {
+    width: 100%;
+    flex-direction: row;
+    overflow-x: auto;
+    border-right: none;
+    border-bottom: 1px solid var(--oswar-border);
+    padding: 8px 12px;
+  }
+  .oswar-nav-btn {
+    width: auto;
+    white-space: nowrap;
+  }
+}
+
+/* Platform control layout */
+.oswar-shell {
+  --oswar-bg: #080b11;
+  --oswar-surface: #10151e;
+  --oswar-surface-2: #18212d;
+  --oswar-border: #293342;
+  --oswar-text-muted: #aab6c6;
+}
+.oswar-header { background: #0b0f17; min-height: 64px; height: auto; }
+.oswar-brand-mark { border-radius: 8px; background: #202d40; font-size: 20px; }
+.oswar-rail { background: #0b0f17; gap: 5px; }
+.oswar-nav-btn { min-height: 44px; border-radius: 9px; text-decoration: none; }
+.oswar-nav-btn.active { background: linear-gradient(100deg, #263342, #161e29); border-color: #47576d; }
+.oswar-panel, .oswar-kpi-card { border-radius: 12px; }
+.oswar-kpi-card { background: linear-gradient(145deg, #18212d, #10151e 75%); gap: 10px; }
+.platform-heading { padding: 6px 0; }
+.platform-heading h1 { margin: 0; font-size: clamp(1.9rem, 4vw, 3rem); letter-spacing: -.045em; }
+.platform-heading p { color: #c1c9d6; margin: 8px 0 0; }
+.orbit-heading {
+  min-height: 180px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  border: 1px solid var(--oswar-border);
+  border-radius: 14px;
+  padding: 24px;
+  background: linear-gradient(90deg, #090d16, #090d1600 75%), url("/orbital-horizon.jpg") right center / cover no-repeat;
+}
+.oswar-summary-link { color: #f7d38b; padding: 14px 18px; text-decoration: none; }
+.platform-pagination, .platform-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.platform-pagination { justify-content: flex-end; color: var(--oswar-text-muted); font-size: 13px; }
+.platform-empty, .platform-error { padding: 12px 16px; }
+.platform-error { color: #fca5a5; }
+.platform-filter { display: flex; align-items: center; gap: 12px; padding: 12px 16px; }
+.platform-filter select { color: inherit; background: var(--oswar-surface-2); padding: 7px; border: 1px solid var(--oswar-border); border-radius: 5px; }
+.oswar-shell :focus-visible { outline: 2px solid #8bc6ff; outline-offset: 2px; }
+@media (max-width: 768px) {
+  .oswar-header { flex-wrap: wrap; padding: 10px 12px; }
+  .oswar-header-meta { flex-wrap: wrap; }
+  .oswar-rail { display: flex; overflow-x: auto; align-items: center; }
+  .oswar-nav-btn { flex-shrink: 0; width: auto; }
+  .oswar-main { padding: 14px; gap: 16px; }
+}
+.oswar-kpi-card { color: var(--oswar-text); text-decoration: none; }
+.oswar-kpi-card:hover { border-color: var(--oswar-border-strong); }
+.platform-recent { list-style: none; margin: 0; padding: 0 16px 12px; }
+.platform-recent li { display: flex; justify-content: space-between; gap: 12px; align-items: center; padding: 12px 0; border-top: 1px solid var(--oswar-border); }
+.platform-recent li strong { overflow-wrap: anywhere; font-size: 13px; }
+.platform-recent li small, .platform-recent time { display: block; color: var(--oswar-text-muted); font-size: 12px; }
