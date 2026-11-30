@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from cryptography.fernet import Fernet
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -113,6 +114,12 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "RCH_ENCRYPTION_KEY must not use the default development key outside development/test/local environments."
                 )
+            try:
+                Fernet(self.rch_encryption_key.encode("utf-8"))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    "RCH_ENCRYPTION_KEY must be a valid Fernet key outside development/test/local environments."
+                ) from exc
         return self
 
     # SSRF safety: private/loopback hosts are ALWAYS blocked unless explicitly

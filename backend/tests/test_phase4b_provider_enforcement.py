@@ -4,6 +4,7 @@ from unittest.mock import patch
 import uuid
 
 import pytest
+from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 
 from app.core.database import get_session_factory
@@ -298,6 +299,7 @@ def test_7_and_8_and_9_unknown_connector_impersonation_and_rbac(
     # 9: In non-dev/test env, production adapter key cannot be registered with is_test_provider=True
     monkeypatch.setenv("RCH_ENV", "production")
     monkeypatch.setenv("RCH_JWT_SECRET", "prod-test-secret-at-least-32-bytes-long-12345")
+    monkeypatch.setenv("RCH_ENCRYPTION_KEY", Fernet.generate_key().decode("ascii"))
     monkeypatch.setenv("RCH_CORS_ORIGINS", "https://app.rch.com,https://admin.rch.com")
     get_settings.cache_clear()
     try:
@@ -313,6 +315,7 @@ def test_7_and_8_and_9_unknown_connector_impersonation_and_rbac(
     finally:
         monkeypatch.setenv("RCH_ENV", "test")
         monkeypatch.delenv("RCH_JWT_SECRET", raising=False)
+        monkeypatch.delenv("RCH_ENCRYPTION_KEY", raising=False)
         monkeypatch.delenv("RCH_CORS_ORIGINS", raising=False)
         get_settings.cache_clear()
 

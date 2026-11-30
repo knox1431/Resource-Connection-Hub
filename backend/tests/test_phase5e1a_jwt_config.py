@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 import jwt
 import pytest
+from cryptography.fernet import Fernet
 from sqlalchemy import text
 
 from app.core.config import Settings, get_settings
@@ -57,12 +58,12 @@ def test_production_rejects_short_secret() -> None:
     assert short_secret not in msg
 
 
-def test_production_accepts_strong_secret() -> None:
+def test_production_accepts_strong_secret_and_valid_fernet_key() -> None:
     strong_secret = "prod-strong-jwt-signing-key-32-bytes-minimum-ok"
     s = Settings(
         RCH_ENV="Production",
         RCH_JWT_SECRET=strong_secret,
-        RCH_ENCRYPTION_KEY="prod-fernet-key-for-test-placeholder",
+        RCH_ENCRYPTION_KEY=Fernet.generate_key().decode("ascii"),
         RCH_CORS_ORIGINS="https://app.example.test,https://admin.example.test",
         _env_file=None,
     )
@@ -70,6 +71,21 @@ def test_production_accepts_strong_secret() -> None:
     assert s.rch_jwt_issuer == "rch-api"
     assert s.rch_jwt_audience_tenant == "rch-tenant-portal"
     assert s.rch_jwt_audience_admin == "rch-super-admin"
+
+
+def test_production_rejects_invalid_fernet_key_without_exposing_it() -> None:
+    invalid_key = "prod-invalid-fernet-key-must-not-be-returned"
+    with pytest.raises(ValueError) as exc_info:
+        Settings(
+            RCH_ENV="production",
+            RCH_JWT_SECRET="prod-strong-jwt-signing-key-32-bytes-minimum-ok",
+            RCH_ENCRYPTION_KEY=invalid_key,
+            RCH_CORS_ORIGINS="https://app.example.test,https://admin.example.test",
+            _env_file=None,
+        )
+    message = str(exc_info.value)
+    assert "RCH_ENCRYPTION_KEY must be a valid Fernet key" in message
+    assert invalid_key not in message
 
 
 def test_production_requires_explicit_cors_origins() -> None:

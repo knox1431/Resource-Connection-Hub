@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import uuid
 
+from cryptography.fernet import Fernet
 import jwt
 import pytest
 from fastapi.testclient import TestClient
@@ -190,6 +191,7 @@ def test_production_cors_and_audience_configuration_validation():
     prod_settings = Settings(
         RCH_ENV="production",
         RCH_JWT_SECRET="a-very-strong-production-secret-at-least-32-bytes",
+        RCH_ENCRYPTION_KEY=Fernet.generate_key().decode("ascii"),
         RCH_CORS_ORIGINS="https://app.rch.com,https://admin.rch.com",
         _env_file=None,
     )
@@ -202,6 +204,7 @@ def test_production_cors_and_audience_configuration_validation():
     assert not Settings(
         RCH_ENV="production",
         RCH_JWT_SECRET="a-very-strong-production-secret-at-least-32-bytes",
+        RCH_ENCRYPTION_KEY=Fernet.generate_key().decode("ascii"),
         RCH_ALLOW_LOOPBACK_TEST_PROVIDER=True,
         RCH_CORS_ORIGINS="https://app.rch.com,https://admin.rch.com",
         _env_file=None,
