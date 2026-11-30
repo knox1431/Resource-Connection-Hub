@@ -10,6 +10,7 @@ import time
 from unittest.mock import patch
 import uuid
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -110,6 +111,21 @@ def _sign_erpnext_b64(secret: str, raw: bytes) -> str:
 # ---------------------------------------------------------------------------
 # A & E: Request Security + Local Test Provider
 # ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def fixture_provider_dns(monkeypatch):
+    """Resolve only the mocked provider host. Keep the real destination policy active."""
+    import socket
+
+    resolve = socket.getaddrinfo
+
+    def fixture_lookup(host, port, *args, **kwargs):
+        if host == "provider.fixture.test":
+            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("93.184.215.14", port))]
+        return resolve(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", fixture_lookup)
 
 
 def test_a_and_e_request_security_and_local_test_provider(
@@ -525,7 +541,7 @@ def test_c_erpnext_frappe_webhook_verification(client: TestClient) -> None:
     headers, conn_id = _create_provider_conn(
         client,
         adapter_meta_provider="erpnext-vms",
-        base_url="https://example.com",
+        base_url="https://provider.fixture.test",
     )
     secret = "erpnext-frappe-webhook-secret"
     assert (
@@ -610,7 +626,7 @@ def test_d_odoo_native_webhooks_disabled_polling_intact(client: TestClient) -> N
     headers, conn_id = _create_provider_conn(
         client,
         adapter_meta_provider="odoo-ims",
-        base_url="https://example.com",
+        base_url="https://provider.fixture.test",
         extra_config={"database": "rch_odoo", "hosting_type": "self_hosted_community"},
     )
     raw = json.dumps({"event_id": "odoo-1", "data": {"id": 1}}).encode("utf-8")

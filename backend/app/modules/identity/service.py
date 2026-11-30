@@ -12,6 +12,7 @@ from app.core.errors import ConflictError, ForbiddenError, RCHError, Unauthorize
 from app.core.messaging import get_redis_client
 from app.core.security import (
     MemberRole,
+    PlatformAdminContext,
     TenantContext,
     create_access_token,
     create_refresh_token,
@@ -64,8 +65,9 @@ def _issue_refresh_token_record(
     db: Session,
     *,
     user: User,
-    default_organization_id: uuid.UUID,
+    default_organization_id: uuid.UUID | None = None,
     family_id: uuid.UUID | None = None,
+    audience: str | None = None,
 ) -> tuple[str, str]:
     fam = family_id or uuid.uuid4()
     raw_refresh, token_jti, expires_at = create_refresh_token(
@@ -73,6 +75,7 @@ def _issue_refresh_token_record(
         email=user.email,
         default_organization_id=default_organization_id,
         family_id=fam,
+        audience=audience,
     )
     row = UserRefreshToken(
         user_id=user.id,
@@ -170,7 +173,11 @@ def register_user_and_org(
         AuthTokenResponse(
             access_token=token,
             user=UserResponse(
-                id=user.id, email=user.email, full_name=user.full_name, is_active=user.is_active
+                id=user.id,
+                email=user.email,
+                full_name=user.full_name,
+                is_active=user.is_active,
+                is_platform_admin=user.is_platform_admin,
             ),
             active_organization=orgs[0],
             organizations=orgs,
@@ -214,7 +221,11 @@ def login_user(db: Session, payload: LoginRequest) -> tuple[AuthTokenResponse, s
         AuthTokenResponse(
             access_token=token,
             user=UserResponse(
-                id=user.id, email=user.email, full_name=user.full_name, is_active=user.is_active
+                id=user.id,
+                email=user.email,
+                full_name=user.full_name,
+                is_active=user.is_active,
+                is_platform_admin=user.is_platform_admin,
             ),
             active_organization=active_org,
             organizations=orgs,
@@ -338,6 +349,7 @@ def refresh_user_session(
                 email=user.email,
                 full_name=user.full_name,
                 is_active=user.is_active,
+                is_platform_admin=user.is_platform_admin,
             ),
             active_organization=active_org,
             organizations=orgs,
@@ -346,17 +358,23 @@ def refresh_user_session(
     )
 
 
-def logout_user_session(db: Session, raw_refresh_token: str | None) -> None:
+def logout_user_session(
+    db: Session,
+    raw_refresh_token: str | None,
+    *,
+    expected_audience: str | None = None,
+) -> None:
     if not raw_refresh_token or not raw_refresh_token.strip():
         return
     settings = get_settings()
+    resolved_audience = expected_audience or settings.rch_jwt_audience_tenant
     try:
         claims = jwt.decode(
             raw_refresh_token,
             settings.rch_jwt_secret,
             algorithms=["HS256"],
             issuer=settings.rch_jwt_issuer,
-            audience=settings.rch_jwt_audience,
+            audience=resolved_audience,
             options={"verify_exp": False},
         )
         if claims.get("token_type") != "refresh":
@@ -377,6 +395,166 @@ def logout_user_session(db: Session, raw_refresh_token: str | None) -> None:
     db.commit()
 
 
+def login_super_admin(db: Session, payload: LoginRequest) -> tuple[dict, str]:
+    settings = get_settings()
+    user = db.execute(
+        select(User).where(User.email == payload.email.lower(), User.is_active.is_(True))
+    ).scalar_one_or_none()
+    if user is None or not verify_password(payload.password, user.password_hash):
+        raise UnauthorizedError("Invalid email or password.")
+    if not user.is_platform_admin:
+        raise ForbiddenError("Platform administrator privileges are required.")
+
+    token = create_access_token(
+        user_id=user.id,
+        email=user.email,
+        default_organization_id=None,
+        audience=settings.rch_jwt_audience_admin,
+    )
+    raw_refresh, _ = _issue_refresh_token_record(
+        db,
+        user=user,
+        default_organization_id=None,
+        audience=settings.rch_jwt_audience_admin,
+    )
+    db.commit()
+    return (
+        {
+            "access_token": token,
+            "token_type": "bearer",
+            "user": UserResponse(
+                id=user.id,
+                email=user.email,
+                full_name=user.full_name,
+                is_active=user.is_active,
+                is_platform_admin=user.is_platform_admin,
+            ),
+        },
+        raw_refresh,
+    )
+
+
+def refresh_super_admin_session(
+    db: Session,
+    raw_refresh_token: str | None,
+    *,
+    client_key: str = "unknown",
+) -> tuple[dict, str]:
+    settings = get_settings()
+    _enforce_refresh_rate_limit(f"admin:{client_key}")
+    if not raw_refresh_token or not raw_refresh_token.strip():
+        raise UnauthorizedError("Refresh token is required.")
+
+    claims = decode_refresh_token(
+        raw_refresh_token,
+        expected_audience=settings.rch_jwt_audience_admin,
+    )
+    try:
+        user_id = uuid.UUID(claims["sub"])
+        family_id = uuid.UUID(claims["family_id"])
+        jti = str(claims["jti"])
+    except (KeyError, ValueError) as exc:
+        raise UnauthorizedError("Malformed refresh token claims.") from exc
+
+    stored = db.execute(
+        select(UserRefreshToken)
+        .where(UserRefreshToken.jti == jti)
+        .with_for_update()
+    ).scalar_one_or_none()
+
+    if stored is None or not verify_refresh_token_hash(raw_refresh_token, stored.token_hash):
+        raise UnauthorizedError("Invalid refresh token.")
+
+    if stored.user_id != user_id or stored.family_id != family_id:
+        raise UnauthorizedError("Refresh token does not match session owner.")
+
+    now = utcnow()
+    if stored.revoked_at is not None:
+        if stored.revoked_reason == "rotated":
+            db.execute(
+                update(UserRefreshToken)
+                .where(
+                    UserRefreshToken.family_id == stored.family_id,
+                    UserRefreshToken.revoked_at.is_(None),
+                )
+                .values(revoked_at=now, revoked_reason="reuse_detected")
+            )
+            db.commit()
+        raise UnauthorizedError("Refresh session has been revoked.")
+
+    if stored.expires_at <= now:
+        stored.revoked_at = now
+        stored.revoked_reason = "expired"
+        db.commit()
+        raise UnauthorizedError("Refresh token has expired.")
+
+    user = db.execute(
+        select(User).where(User.id == user_id, User.is_active.is_(True))
+    ).scalar_one_or_none()
+    if user is None:
+        raise UnauthorizedError("Authenticated user account is not active.")
+    if not user.is_platform_admin:
+        raise ForbiddenError("Platform administrator privileges are required.")
+
+    new_refresh, new_jti = _issue_refresh_token_record(
+        db,
+        user=user,
+        default_organization_id=None,
+        family_id=stored.family_id,
+        audience=settings.rch_jwt_audience_admin,
+    )
+    stored.revoked_at = now
+    stored.revoked_reason = "rotated"
+    stored.replaced_by_jti = new_jti
+
+    new_access = create_access_token(
+        user_id=user.id,
+        email=user.email,
+        default_organization_id=None,
+        audience=settings.rch_jwt_audience_admin,
+    )
+    db.commit()
+
+    return (
+        {
+            "access_token": new_access,
+            "token_type": "bearer",
+            "user": UserResponse(
+                id=user.id,
+                email=user.email,
+                full_name=user.full_name,
+                is_active=user.is_active,
+                is_platform_admin=user.is_platform_admin,
+            ),
+        },
+        new_refresh,
+    )
+
+
+def logout_super_admin_session(db: Session, raw_refresh_token: str | None) -> None:
+    settings = get_settings()
+    logout_user_session(
+        db,
+        raw_refresh_token,
+        expected_audience=settings.rch_jwt_audience_admin,
+    )
+
+
+def get_super_admin_me(db: Session, ctx: PlatformAdminContext) -> UserResponse:
+    user = db.get(User, ctx.user_id)
+    if user is None or not user.is_active:
+        raise UnauthorizedError("Authenticated user account is not active.")
+    if not user.is_platform_admin:
+        raise ForbiddenError("Platform administrator privileges are required.")
+    return UserResponse(
+        id=user.id,
+        email=user.email,
+        full_name=user.full_name,
+        is_active=user.is_active,
+        is_platform_admin=user.is_platform_admin,
+    )
+
+
 def get_me(db: Session, ctx: TenantContext) -> MeResponse:
     user = db.get(User, ctx.user_id)
     if user is None:
@@ -387,7 +565,11 @@ def get_me(db: Session, ctx: TenantContext) -> MeResponse:
         raise ForbiddenError("Active organization membership not found.")
     return MeResponse(
         user=UserResponse(
-            id=user.id, email=user.email, full_name=user.full_name, is_active=user.is_active
+            id=user.id,
+            email=user.email,
+            full_name=user.full_name,
+            is_active=user.is_active,
+            is_platform_admin=user.is_platform_admin,
         ),
         active_organization=active,
         organizations=orgs,

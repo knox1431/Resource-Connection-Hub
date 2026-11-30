@@ -90,11 +90,18 @@ def process_message(body: bytes, properties: pika.BasicProperties) -> bool:
 
 
 def run_worker() -> None:
+    import os
+    import socket
+
+    from app.core.messaging import publish_process_heartbeat
+
     configure_logging()
     configure_telemetry()
     signal.signal(signal.SIGINT, _handle_signal)
     signal.signal(signal.SIGTERM, _handle_signal)
     settings = get_settings()
+    instance_id = f"{socket.gethostname()}-{os.getpid()}"
+    last_hb = 0.0
 
     while not _shutdown:
         try:
@@ -104,6 +111,8 @@ def run_worker() -> None:
             declare_sync_topology(channel)
             channel.basic_qos(prefetch_count=10)
             logger.info("Worker connected to RabbitMQ queue=%s", SYNC_QUEUE)
+            publish_process_heartbeat("worker", instance_id, ttl_seconds=30, metadata={"queue": SYNC_QUEUE})
+            last_hb = time.monotonic()
 
             def _on_message(ch, method, properties, body):
                 try:
@@ -125,6 +134,10 @@ def run_worker() -> None:
             channel.basic_consume(queue=SYNC_QUEUE, on_message_callback=_on_message)
             while not _shutdown:
                 conn.process_data_events(time_limit=1)
+                now_mono = time.monotonic()
+                if now_mono - last_hb >= 10.0:
+                    publish_process_heartbeat("worker", instance_id, ttl_seconds=30, metadata={"queue": SYNC_QUEUE})
+                    last_hb = now_mono
             conn.close()
         except Exception:
             logger.exception("Worker connection error; retrying in 3s")

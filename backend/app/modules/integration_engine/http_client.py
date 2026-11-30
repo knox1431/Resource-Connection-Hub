@@ -286,6 +286,61 @@ def execute_outbound_operation(
             paginate=paginate,
             max_pages_override=max_pages_override,
         )
+    if adapter is not None and (
+        adapter.adapter_key() == "generic-graphql" or resource.get("protocol") == "graphql"
+    ):
+        _enforce_local_rate_limit(connection_id, rpm)
+        gql_adapter = adapter
+        if not hasattr(gql_adapter, "execute_graphql_operation"):
+            from app.modules.integration_engine.adapters import resolve_adapter_for_connector_key
+
+            gql_adapter = resolve_adapter_for_connector_key("generic-graphql")
+        res = gql_adapter.execute_graphql_operation(  # type: ignore[attr-defined]
+            base_url=base_url,
+            resource=resource,
+            default_headers=default_headers,
+            auth_headers=auth_headers or {},
+            auth_query_params=auth_query_params,
+            extra_config=extra_config,
+            query_params=query_params,
+            extra_headers=extra_headers,
+            json_body=json_body,
+            pagination_rules=pagination_rules,
+            timeout_settings=timeout_settings,
+            max_response_bytes=max_response_bytes,
+            allow_test_provider_host=allow_test_provider_host,
+            error_mappings=error_mappings,
+            paginate=paginate,
+            max_pages_override=max_pages_override,
+        )
+        res["correlation_id"] = get_correlation_id()
+        return res
+    if adapter is not None and (
+        adapter.adapter_key() == "generic-soap" or resource.get("protocol") == "soap"
+    ):
+        _enforce_local_rate_limit(connection_id, rpm)
+        soap_adapter = adapter
+        if not hasattr(soap_adapter, "execute_soap_operation"):
+            from app.modules.integration_engine.adapters import resolve_adapter_for_connector_key
+
+            soap_adapter = resolve_adapter_for_connector_key("generic-soap")
+        res = soap_adapter.execute_soap_operation(  # type: ignore[attr-defined]
+            base_url=base_url,
+            resource=resource,
+            default_headers=default_headers,
+            auth_headers=auth_headers or {},
+            auth_query_params=auth_query_params,
+            extra_config=extra_config,
+            query_params=query_params,
+            extra_headers=extra_headers,
+            json_body=json_body,
+            timeout_settings=timeout_settings,
+            max_response_bytes=max_response_bytes,
+            allow_test_provider_host=allow_test_provider_host,
+            error_mappings=error_mappings,
+        )
+        res["correlation_id"] = get_correlation_id()
+        return res
     method = str(resource["method"]).upper()
     raw_path = str(resource["path"])
     try:

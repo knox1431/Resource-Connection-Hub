@@ -28,6 +28,7 @@ const CATALOG_TABS: CatalogTab[] = [
   { slug: "inventory-locations", label: "Inventory locations", writable: true, columns: ["code", "name", "location_type", "warehouse_code"] },
   { slug: "inventory-balances", label: "Inventory balances", writable: true, columns: ["product_id", "location_id", "on_hand_qty", "reserved_qty", "available_qty", "uom"] },
   { slug: "vendors", label: "Vendors", writable: true, columns: ["vendor_code", "name", "contact_email", "currency", "status"] },
+  { slug: "sales-orders", label: "Sales orders", writable: false, columns: ["order_number", "customer_id", "status", "total_amount", "currency", "ordered_at"] },
   { slug: "purchase-order-references", label: "Purchase orders", writable: false, columns: ["po_number", "status", "total_amount", "currency", "approval_status"] },
   { slug: "purchase-order-lines", label: "Purchase order lines", writable: false, columns: ["purchase_order_id", "sku", "quantity", "uom", "unit_price", "line_total"] },
   { slug: "goods-receipts", label: "Goods receipts", writable: false, columns: ["receipt_number", "status", "received_at", "company_code"] },

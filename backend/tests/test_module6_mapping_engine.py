@@ -87,6 +87,16 @@ def test_field_mapping_transforms_defaults_dry_run_and_validation(
     assert bad_dry.json()["valid"] is False
     assert any("Type mismatch on 'email'" in e for e in bad_dry.json()["errors"])
 
+    blocked = client.post(f"/api/v1/mappings/{m_id}/activate", headers=headers)
+    assert blocked.status_code == 400
+    assert blocked.json()["error"]["code"] == "mapping_dry_run_required"
+    retry = client.post(
+        f"/api/v1/mappings/{m_id}/test", headers=headers,
+        json={"sample_payload": {"ext_id": "CUST-9", "company_name": "Global Parts",
+                                 "contact_email": "buyer@global.example", "vip_flag": "true"}},
+    )
+    assert retry.status_code == 200 and retry.json()["valid"], retry.text
+
     # Activate & deactivate + verify history
     assert client.post(f"/api/v1/mappings/{m_id}/activate", headers=headers).json()["status"] == "active"
     assert client.post(f"/api/v1/mappings/{m_id}/deactivate", headers=headers).json()["status"] == "inactive"
@@ -152,6 +162,12 @@ def test_assisted_high_impact_mapping_requires_review_before_activation(
     assert rev.status_code == 200
     assert rev.json()["reviewed_by_user_id"] is not None
 
+    dry_run = client.post(
+        f"/api/v1/mappings/{m_id}/test", headers=headers,
+        json={"sample_payload": {"product_ext_id": "PROD-001", "location_code": "WH-MAIN",
+                                 "on_hand_qty": 10, "reserved_qty": 2, "available_qty": 8}},
+    )
+    assert dry_run.status_code == 200 and dry_run.json()["valid"], dry_run.text
     act = client.post(f"/api/v1/mappings/{m_id}/activate", headers=headers)
     assert act.status_code == 200
     assert act.json()["status"] == "active"
@@ -178,7 +194,10 @@ def test_provider_payload_mapping_hubspot_odoo_and_erpnext(
                     "source_field": "properties.dealstage",
                     "target_field": "status",
                     "transform": "map_enum",
-                    "transform_args": {"map": {"closedwon": "confirmed", "closedlost": "cancelled"}, "default": "draft"},
+                    # A won CRM opportunity is evidence of commercial intent, but it is not
+                    # an order confirmation. Keep it non-executable until CRM/order policy
+                    # or an operator confirms it in the order system.
+                    "transform_args": {"map": {"closedwon": "draft", "closedlost": "cancelled"}, "default": "draft"},
                 },
                 {"source_field": "properties.amount", "target_field": "total_amount", "transform": "to_number"},
                 {"source_field": "properties.deal_currency_code", "target_field": "currency", "default_value": "USD"},
@@ -207,7 +226,7 @@ def test_provider_payload_mapping_hubspot_odoo_and_erpnext(
     hs_out = hs_dry.json()
     assert hs_out["valid"] is True, hs_out
     assert hs_out["canonical_output"]["order_number"] == "998877"
-    assert hs_out["canonical_output"]["status"] == "confirmed"
+    assert hs_out["canonical_output"]["status"] == "draft"
     assert hs_out["canonical_output"]["total_amount"] == 4500.5
     assert hs_out["canonical_output"]["extensions"]["close_date"] == "2026-12-01T15:30:00+00:00"
 

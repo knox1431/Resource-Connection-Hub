@@ -21,6 +21,7 @@ from app.modules.audit.service import record_audit_event
 from app.modules.auth_manager.models import ConnectionCredential, OAuthAuthState
 from app.modules.auth_manager.schemas import (
     CredentialSummaryResponse,
+    HealthCheckItem,
     HealthCheckRequest,
     HealthCheckResponse,
     OAuthCallbackRequest,
@@ -816,7 +817,14 @@ def run_connection_health_check(
             actor_user_id=ctx.user_id,
             auto_refresh=True,
         )
-        probe_path = payload.probe_path
+        probe_path = payload.probe_path or (conn.extra_config or {}).get("health_check_path")
+        probe_method = (
+            payload.probe_method
+            or (conn.extra_config or {}).get("health_check_method")
+            or "GET"
+        ).upper()
+        if probe_method not in {"GET", "HEAD", "POST"}:
+            probe_method = "GET"
         if not probe_path:
             active_def = db.execute(
                 select(IntegrationDefinition).where(
@@ -869,6 +877,26 @@ def run_connection_health_check(
                 details={"probe_path": "/jsonrpc", "http_status": http_status},
             )
             db.commit()
+            is_https = conn.base_url.lower().startswith("https://")
+            odoo_checks = {
+                "dns_resolution": HealthCheckItem(status="passed", detail="Hostname resolved"),
+                "network_connection": HealthCheckItem(
+                    status="passed" if http_status is not None else "failed",
+                    detail=f"HTTP {http_status}" if http_status is not None else msg,
+                ),
+                "tls_verification": HealthCheckItem(
+                    status="not_applicable" if not is_https else ("passed" if http_status is not None else "failed"),
+                    detail="HTTP local/test transport" if not is_https else ("TLS handshake verified" if http_status is not None else msg),
+                ),
+                "authentication": HealthCheckItem(
+                    status="passed" if healthy else ("failed" if http_status is not None else "not_tested"),
+                    detail=msg,
+                ),
+                "capabilities": HealthCheckItem(
+                    status="passed" if healthy else "not_tested",
+                    detail="Odoo JSON-RPC models reachable" if healthy else "Requires valid authentication",
+                ),
+            }
             return HealthCheckResponse(
                 connection_id=conn.id,
                 healthy=healthy,
@@ -877,6 +905,7 @@ def run_connection_health_check(
                 error_category=err_cat,
                 message=msg,
                 checked_at=checked_at,
+                checks=odoo_checks,
             )
         if not probe_path:
             probe_path = adapter.resolve_health_probe_path()
@@ -886,11 +915,17 @@ def run_connection_health_check(
             allow_test_provider_host=conn.is_test_provider,
             resolve_dns=True,
         )
+        is_https = validated.lower().startswith("https://")
         with httpx.Client(
             timeout=httpx.Timeout(float(conn.timeout_seconds)),
             follow_redirects=False,
         ) as client:
-            resp = client.get(validated, headers=auth_headers, params=auth_query)
+            if probe_method == "HEAD":
+                resp = client.head(validated, headers=auth_headers, params=auth_query)
+            elif probe_method == "POST":
+                resp = client.post(validated, headers=auth_headers, params=auth_query)
+            else:
+                resp = client.get(validated, headers=auth_headers, params=auth_query)
 
         healthy = 200 <= resp.status_code < 300
         err_cat: str | None = None
@@ -924,6 +959,43 @@ def run_connection_health_check(
             details={"probe_path": probe_path, "http_status": resp.status_code},
         )
         db.commit()
+        from app.modules.telegram.service import notify_tenant_event
+
+        notify_tenant_event(
+            db,
+            organization_id=ctx.organization_id,
+            category="connection_events",
+            title="Connection Healthy" if healthy else "Connection Health Check Failed",
+            message=f"Connection '{conn.name}' ({conn.id}) status: {conn.health_status} (HTTP {resp.status_code}).",
+        )
+        db.commit()
+        auth_failed = resp.status_code in {401, 403} or err_cat in {"authentication_error", "authorization_error"}
+        is_no_auth = conn.auth_method == "none"
+        checks = {
+            "dns_resolution": HealthCheckItem(status="passed", detail="Outbound hostname resolved"),
+            "network_connection": HealthCheckItem(
+                status="passed",
+                detail=f"{probe_method} {probe_path} connected (HTTP {resp.status_code})",
+            ),
+            "tls_verification": HealthCheckItem(
+                status="passed" if is_https else "not_applicable",
+                detail="TLS certificate verified" if is_https else "HTTP local/test transport",
+            ),
+            "authentication": HealthCheckItem(
+                status="not_applicable"
+                if (is_no_auth and not auth_failed)
+                else ("passed" if healthy else ("failed" if auth_failed else "not_tested")),
+                detail="No authentication configured (public API)"
+                if (is_no_auth and not auth_failed)
+                else ("Credentials accepted" if healthy else (err_msg or f"HTTP {resp.status_code}")),
+            ),
+            "capabilities": HealthCheckItem(
+                status="passed" if healthy else ("not_tested" if auth_failed else "failed"),
+                detail=f"{probe_method} {probe_path} returned HTTP {resp.status_code}"
+                if healthy
+                else (err_msg or f"Endpoint {probe_method} {probe_path} returned HTTP {resp.status_code}"),
+            ),
+        }
         return HealthCheckResponse(
             connection_id=conn.id,
             healthy=healthy,
@@ -932,6 +1004,7 @@ def run_connection_health_check(
             error_category=err_cat,
             message="Connected" if healthy else (err_msg or f"Probe {probe_path} returned HTTP {resp.status_code}."),
             checked_at=checked_at,
+            checks=checks,
         )
     except RCHError as exc:
         conn.health_status = "unhealthy"
@@ -949,6 +1022,34 @@ def run_connection_health_check(
             message=exc.message,
         )
         db.commit()
+        from app.modules.telegram.service import notify_tenant_event
+
+        notify_tenant_event(
+            db,
+            organization_id=ctx.organization_id,
+            category="connection_events",
+            title="Connection Health Check Failed",
+            message=f"Connection '{conn.name}' ({conn.id}) status: unhealthy ({exc.message}).",
+        )
+        db.commit()
+        is_dns_or_ssrf = exc.error_category == "ssrf_blocked" or "DNS" in exc.message or "Placeholder" in exc.message
+        is_auth_err = exc.error_category in {"authentication_error", "authorization_error"}
+        err_checks = {
+            "dns_resolution": HealthCheckItem(
+                status="failed" if is_dns_or_ssrf else "not_tested",
+                detail=exc.message if is_dns_or_ssrf else "Not reached due to prior error",
+            ),
+            "network_connection": HealthCheckItem(status="not_tested", detail="Blocked before network request"),
+            "tls_verification": HealthCheckItem(
+                status="not_applicable" if not conn.base_url.lower().startswith("https://") else "not_tested",
+                detail="Not reached",
+            ),
+            "authentication": HealthCheckItem(
+                status="failed" if is_auth_err else "not_tested",
+                detail=exc.message if is_auth_err else "Not reached",
+            ),
+            "capabilities": HealthCheckItem(status="not_tested", detail="Not reached"),
+        }
         return HealthCheckResponse(
             connection_id=conn.id,
             healthy=False,
@@ -956,18 +1057,70 @@ def run_connection_health_check(
             error_category=exc.error_category,
             message=exc.message,
             checked_at=checked_at,
+            checks=err_checks,
         )
-    except Exception as exc:
+    except httpx.TimeoutException as exc:
+        msg = f"Connection timed out after {conn.timeout_seconds}s while reaching provider."
         conn.health_status = "unhealthy"
         conn.last_health_check_at = checked_at
-        conn.last_error_message = str(exc)
+        conn.last_error_message = msg
         conn.status = "error"
         db.commit()
         return HealthCheckResponse(
             connection_id=conn.id,
             healthy=False,
             health_status="unhealthy",
-            error_category="network_error",
-            message=f"Health check failed: {exc}",
+            error_category="timeout_error",
+            message=msg,
             checked_at=checked_at,
+            checks={
+                "dns_resolution": HealthCheckItem(status="passed", detail="Hostname resolved"),
+                "network_connection": HealthCheckItem(status="failed", detail=msg),
+                "tls_verification": HealthCheckItem(
+                    status="not_applicable" if not conn.base_url.lower().startswith("https://") else "not_tested",
+                    detail="Connection timed out",
+                ),
+                "authentication": HealthCheckItem(status="not_tested", detail="Connection timed out"),
+                "capabilities": HealthCheckItem(status="not_tested", detail="Connection timed out"),
+            },
+        )
+    except Exception as exc:
+        err_text = str(exc)
+        is_tls = any(k in err_text.lower() for k in ("ssl", "tls", "certificate", "handshake"))
+        msg = f"TLS verification failed: {err_text}" if is_tls else f"Health check failed: {err_text}"
+        conn.health_status = "unhealthy"
+        conn.last_health_check_at = checked_at
+        conn.last_error_message = msg
+        conn.status = "error"
+        db.commit()
+        from app.modules.telegram.service import notify_tenant_event
+
+        notify_tenant_event(
+            db,
+            organization_id=ctx.organization_id,
+            category="connection_events",
+            title="Connection Health Check Failed",
+            message=f"Connection '{conn.name}' ({conn.id}) status: unhealthy ({msg}).",
+        )
+        db.commit()
+        return HealthCheckResponse(
+            connection_id=conn.id,
+            healthy=False,
+            health_status="unhealthy",
+            error_category="tls_error" if is_tls else "network_error",
+            message=msg,
+            checked_at=checked_at,
+            checks={
+                "dns_resolution": HealthCheckItem(status="passed", detail="Hostname resolved"),
+                "network_connection": HealthCheckItem(
+                    status="passed" if is_tls else "failed",
+                    detail="TCP connected; TLS handshake failed" if is_tls else err_text,
+                ),
+                "tls_verification": HealthCheckItem(
+                    status="failed" if is_tls else ("not_applicable" if not conn.base_url.lower().startswith("https://") else "not_tested"),
+                    detail=err_text if is_tls else "Network connection failed",
+                ),
+                "authentication": HealthCheckItem(status="not_tested", detail="Connection did not complete"),
+                "capabilities": HealthCheckItem(status="not_tested", detail="Connection did not complete"),
+            },
         )

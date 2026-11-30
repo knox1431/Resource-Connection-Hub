@@ -71,6 +71,11 @@ def _setup_pollable_conn(
             ],
         },
     ).json()
+    dry_run = client.post(
+        f"/api/v1/mappings/{m['id']}/test", headers=headers,
+        json={"sample_payload": {"ext_id": "C-1", "company_name": "Fixture Customer", "contact_email": "buyer@example.com"}},
+    )
+    assert dry_run.status_code == 200 and dry_run.json()["valid"], dry_run.text
     assert client.post(f"/api/v1/mappings/{m['id']}/activate", headers=headers).status_code == 200
 
     db = get_session_factory()()

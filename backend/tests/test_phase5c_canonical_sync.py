@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import uuid
+import pathlib
 from decimal import Decimal
 
 import psycopg
@@ -393,7 +394,8 @@ def test_phase5c_alembic_upgrade_and_downgrade_disposable_db(monkeypatch) -> Non
     monkeypatch.setenv("DATABASE_URL", disp_sa_url)
     get_settings.cache_clear()
     try:
-        cfg = Config("alembic.ini")
+        cfg = Config(str(pathlib.Path(__file__).resolve().parents[1] / "alembic.ini"))
+        cfg.set_main_option("script_location", str(pathlib.Path(__file__).resolve().parents[1] / "alembic"))
         cfg.set_main_option("sqlalchemy.url", disp_sa_url)
         command.upgrade(cfg, "head")
 

@@ -91,6 +91,26 @@ def validate_outbound_url(
     if not resolve_dns:
         return url.strip()
 
+    # Reject RFC 2606 / documentation / placeholder hostnames before attempting DNS
+    placeholder_exact = {
+        "example.com",
+        "example.org",
+        "example.net",
+        "your-company.erpnext.com",
+        "api.your-service.com",
+    }
+    if (
+        hostname in placeholder_exact
+        or hostname.endswith(".example.com")
+        or hostname.endswith(".example.org")
+        or hostname.endswith(".example.net")
+        or hostname.endswith(".invalid")
+    ):
+        raise SSRFBlockedError(
+            f"Placeholder hostname '{hostname}' cannot be used as an outbound integration endpoint. Configure your real system's HTTPS URL.",
+            details={"hostname": hostname, "reason": "placeholder_endpoint"},
+        )
+
     try:
         addr_infos = socket.getaddrinfo(hostname, parsed.port or (443 if scheme == "https" else 80))
     except socket.gaierror as exc:

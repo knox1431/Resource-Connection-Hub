@@ -13,6 +13,7 @@ class StartOrderToProcurementRequest(BaseModel):
     procurement_connection_id: uuid.UUID
     location_id: uuid.UUID | None = None
     vendor_id: uuid.UUID | None = None
+    approver_user_id: uuid.UUID | None = None
     reservation_resource_name: str = "create_reservation"
     reservation_reconcile_resource_name: str = "get_reservation"
     reservation_delete_resource_name: str = "delete_reservation"

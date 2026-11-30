@@ -15,6 +15,12 @@ node_modules/
 out/
 .turbo/
 npm-debug.log*
+*.tsbuildinfo
+coverage/
+htmlcov/
+playwright-report/
+test-results/
+.coverage*
 
 # Environment & Local Secrets (NEVER commit credentials)
 .env

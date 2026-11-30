@@ -1,0 +1,105 @@
+# Render Blueprint for hosted RCH API + long-running worker/scheduler processes.
+# Attach this blueprint only to a reviewed commit. Fill sync:false values in the
+# Render Dashboard; this file intentionally contains no service credentials or domains.
+envVarGroups:
+  - name: rch-production-runtime
+    envVars:
+      - key: RCH_ENV
+        value: production
+      - key: RCH_LOG_LEVEL
+        value: INFO
+      - key: RCH_JWT_AUDIENCE_TENANT
+        value: rch-tenant-portal
+      - key: RCH_JWT_AUDIENCE_ADMIN
+        value: rch-super-admin
+      - key: RCH_JWT_ISSUER
+        value: rch-api
+      - key: RCH_JWT_SECRET
+        generateValue: true
+      - key: RCH_ENCRYPTION_KEY
+        generateValue: true
+      - key: RCH_ENCRYPTION_KEY_VERSION
+        value: v1
+      - key: RCH_ALLOW_LOOPBACK_TEST_PROVIDER
+        value: "false"
+      - key: RCH_ALLOWED_TEST_HOSTS
+        value: ""
+      - key: DB_POOL_SIZE
+        value: "3"
+      - key: DB_MAX_OVERFLOW
+        value: "0"
+      - key: DB_POOL_RECYCLE
+        value: "300"
+      - key: DB_POOL_TIMEOUT
+        value: "30"
+
+services:
+  - type: web
+    name: rch-api
+    runtime: image
+    image:
+      url: ghcr.io/knox1431/resource-connection-hub@sha256:REPLACE_WITH_REVIEWED_RELEASE_DIGEST
+      creds:
+        fromRegistryCreds:
+          name: rch-backend-ghcr
+    numInstances: 1
+    autoDeployTrigger: "off"
+    healthCheckPath: /health
+    envVars:
+      - fromGroup: rch-production-runtime
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: RABBITMQ_URL
+        sync: false
+      - key: RCH_PUBLIC_BASE_URL
+        sync: false
+      - key: RCH_CORS_ORIGINS
+        sync: false
+      - key: OTEL_SERVICE_NAME
+        value: rch-api
+
+  - type: worker
+    name: rch-worker
+    runtime: image
+    image:
+      url: ghcr.io/knox1431/resource-connection-hub@sha256:REPLACE_WITH_REVIEWED_RELEASE_DIGEST
+      creds:
+        fromRegistryCreds:
+          name: rch-backend-ghcr
+    dockerCommand: python -m app.worker
+    numInstances: 1
+    autoDeployTrigger: "off"
+    envVars:
+      - fromGroup: rch-production-runtime
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: RABBITMQ_URL
+        sync: false
+      - key: OTEL_SERVICE_NAME
+        value: rch-worker
+
+  - type: worker
+    name: rch-scheduler
+    runtime: image
+    image:
+      url: ghcr.io/knox1431/resource-connection-hub@sha256:REPLACE_WITH_REVIEWED_RELEASE_DIGEST
+      creds:
+        fromRegistryCreds:
+          name: rch-backend-ghcr
+    dockerCommand: python -m app.scheduler
+    numInstances: 1
+    autoDeployTrigger: "off"
+    envVars:
+      - fromGroup: rch-production-runtime
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: RABBITMQ_URL
+        sync: false
+      - key: OTEL_SERVICE_NAME
+        value: rch-scheduler

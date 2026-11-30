@@ -81,21 +81,24 @@ def create_access_token(
     *,
     user_id: uuid.UUID,
     email: str,
-    default_organization_id: uuid.UUID,
+    default_organization_id: uuid.UUID | None = None,
+    audience: str | None = None,
 ) -> str:
     settings = get_settings()
     now = datetime.now(timezone.utc)
+    resolved_audience = audience or settings.rch_jwt_audience_tenant
     payload = {
         "sub": str(user_id),
         "email": email,
-        "org_id": str(default_organization_id),
         "iss": settings.rch_jwt_issuer,
-        "aud": settings.rch_jwt_audience,
+        "aud": resolved_audience,
         "jti": str(uuid.uuid4()),
         "token_type": "access",
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(minutes=settings.rch_access_token_expire_minutes)).timestamp()),
     }
+    if default_organization_id is not None:
+        payload["org_id"] = str(default_organization_id)
     return jwt.encode(payload, settings.rch_jwt_secret, algorithm="HS256")
 
 
@@ -111,39 +114,43 @@ def create_refresh_token(
     *,
     user_id: uuid.UUID,
     email: str,
-    default_organization_id: uuid.UUID,
+    default_organization_id: uuid.UUID | None = None,
     family_id: uuid.UUID,
     jti: str | None = None,
+    audience: str | None = None,
 ) -> tuple[str, str, datetime]:
     settings = get_settings()
     now = datetime.now(timezone.utc)
     token_jti = jti or str(uuid.uuid4())
     expires_at = now + timedelta(days=settings.rch_refresh_token_expire_days)
+    resolved_audience = audience or settings.rch_jwt_audience_tenant
     payload = {
         "sub": str(user_id),
         "email": email,
-        "org_id": str(default_organization_id),
         "family_id": str(family_id),
         "iss": settings.rch_jwt_issuer,
-        "aud": settings.rch_jwt_audience,
+        "aud": resolved_audience,
         "jti": token_jti,
         "token_type": "refresh",
         "iat": int(now.timestamp()),
         "exp": int(expires_at.timestamp()),
     }
+    if default_organization_id is not None:
+        payload["org_id"] = str(default_organization_id)
     encoded = jwt.encode(payload, settings.rch_jwt_secret, algorithm="HS256")
     return encoded, token_jti, expires_at
 
 
-def decode_refresh_token(token: str) -> dict:
+def decode_refresh_token(token: str, *, expected_audience: str | None = None) -> dict:
     settings = get_settings()
+    resolved_audience = expected_audience or settings.rch_jwt_audience_tenant
     try:
         claims = jwt.decode(
             token,
             settings.rch_jwt_secret,
             algorithms=["HS256"],
             issuer=settings.rch_jwt_issuer,
-            audience=settings.rch_jwt_audience,
+            audience=resolved_audience,
             options={
                 "require": [
                     "sub",
@@ -167,15 +174,16 @@ def decode_refresh_token(token: str) -> dict:
     return claims
 
 
-def decode_access_token(token: str) -> dict:
+def decode_access_token(token: str, *, expected_audience: str | None = None) -> dict:
     settings = get_settings()
+    resolved_audience = expected_audience or settings.rch_jwt_audience_tenant
     try:
         claims = jwt.decode(
             token,
             settings.rch_jwt_secret,
             algorithms=["HS256"],
             issuer=settings.rch_jwt_issuer,
-            audience=settings.rch_jwt_audience,
+            audience=resolved_audience,
             options={
                 "require": ["sub", "exp", "iat", "iss", "aud", "jti", "token_type"],
             },
@@ -203,7 +211,11 @@ def get_tenant_context(
     if credentials is None or not credentials.credentials:
         raise UnauthorizedError("Bearer authentication token is required.")
 
-    claims = decode_access_token(credentials.credentials)
+    settings = get_settings()
+    claims = decode_access_token(
+        credentials.credentials,
+        expected_audience=settings.rch_jwt_audience_tenant,
+    )
     try:
         user_id = uuid.UUID(claims["sub"])
         target_org_id = uuid.UUID(x_organization_id) if x_organization_id else uuid.UUID(claims["org_id"])
@@ -253,3 +265,45 @@ def require_roles(*allowed_roles: MemberRole):
         return ctx
 
     return _checker
+
+
+@dataclass(frozen=True)
+class PlatformAdminContext:
+    user_id: uuid.UUID
+    email: str
+    correlation_id: str
+
+
+def get_platform_admin_context(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
+) -> PlatformAdminContext:
+    """Dedicated platform-level authorization. Completely independent of tenant roles."""
+    from app.modules.identity.models import User
+
+    if credentials is None or not credentials.credentials:
+        raise UnauthorizedError("Bearer authentication token is required.")
+
+    settings = get_settings()
+    claims = decode_access_token(
+        credentials.credentials,
+        expected_audience=settings.rch_jwt_audience_admin,
+    )
+    try:
+        user_id = uuid.UUID(claims["sub"])
+    except (KeyError, ValueError) as exc:
+        raise UnauthorizedError("Malformed authentication identifier.") from exc
+
+    user = db.execute(
+        select(User).where(User.id == user_id, User.is_active.is_(True))
+    ).scalar_one_or_none()
+    if user is None:
+        raise UnauthorizedError("Authenticated user account is not active.")
+    if not user.is_platform_admin:
+        raise ForbiddenError("Platform administrator privileges are required.")
+
+    return PlatformAdminContext(
+        user_id=user.id,
+        email=user.email,
+        correlation_id=get_correlation_id(),
+    )

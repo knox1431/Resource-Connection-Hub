@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import uuid
+import pathlib
 from datetime import datetime, timezone
 
 import psycopg
@@ -306,7 +307,8 @@ def test_phase5d1_alembic_upgrade_downgrade_reupgrade_disposable_db(monkeypatch)
     monkeypatch.setenv("DATABASE_URL", disp_sa_url)
     get_settings.cache_clear()
     try:
-        cfg = Config("alembic.ini")
+        cfg = Config(str(pathlib.Path(__file__).resolve().parents[1] / "alembic.ini"))
+        cfg.set_main_option("script_location", str(pathlib.Path(__file__).resolve().parents[1] / "alembic"))
         cfg.set_main_option("sqlalchemy.url", disp_sa_url)
 
         # 1. Upgrade to head (0012_phase5d_identity_ambiguity)

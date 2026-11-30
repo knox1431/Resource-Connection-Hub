@@ -43,6 +43,7 @@ class FieldMapping(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     rules: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False, default=list)
     validation_errors: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
+    validated_rules_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     is_valid: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
 

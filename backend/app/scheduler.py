@@ -96,6 +96,11 @@ def run_scheduler_tick() -> dict[str, int]:
 
 
 def run_scheduler(interval_seconds: float | None = None) -> None:
+    import os
+    import socket
+
+    from app.core.messaging import publish_process_heartbeat
+
     configure_logging()
     configure_telemetry()
     signal.signal(signal.SIGINT, _handle_signal)
@@ -108,6 +113,8 @@ def run_scheduler(interval_seconds: float | None = None) -> None:
         else settings.rch_scheduler_interval_seconds
     )
     lock_ttl = max(settings.rch_scheduler_lock_ttl_seconds, int(interval * 3))
+    hb_ttl = max(30, int(interval * 3))
+    instance_id = f"{socket.gethostname()}-{os.getpid()}"
     scheduler_failures = 0
 
     logger.info("Scheduler started (interval=%ss, lock_ttl=%ss)", interval, lock_ttl)
@@ -117,6 +124,12 @@ def run_scheduler(interval_seconds: float | None = None) -> None:
         redis_client: Any = None
         try:
             redis_client = get_redis_client()
+            publish_process_heartbeat(
+                "scheduler",
+                instance_id,
+                ttl_seconds=hb_ttl,
+                metadata={"interval_seconds": interval, "scheduler_failures": scheduler_failures},
+            )
             owner_token = acquire_scheduler_lock(redis_client, ttl_seconds=lock_ttl)
             if owner_token:
                 stats = run_scheduler_tick()

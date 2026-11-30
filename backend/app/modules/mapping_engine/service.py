@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import uuid
 from datetime import datetime, timezone
@@ -503,6 +505,14 @@ def review_mapping(
     return _to_response(m)
 
 
+def _rules_fingerprint(mapping: FieldMapping) -> str:
+    encoded = json.dumps(
+        [str(mapping.id), mapping.version, mapping.canonical_entity_type, mapping.rules],
+        sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def activate_mapping(db: Session, ctx: TenantContext, mapping_id: uuid.UUID) -> FieldMappingResponse:
     m = _get_mapping(db, ctx.organization_id, mapping_id)
     if not m.is_valid:
@@ -520,6 +530,22 @@ def activate_mapping(db: Session, ctx: TenantContext, mapping_id: uuid.UUID) -> 
             code="mapping_review_required",
             message="High-impact or assisted field mappings require explicit review before activation.",
             remediation="Submit review approval via POST /api/v1/mappings/{id}/review first.",
+        )
+
+    db.execute(
+        select(IntegrationConnection.id)
+        .where(IntegrationConnection.id == m.connection_id)
+        .with_for_update()
+    )
+    db.refresh(m, with_for_update=True)
+    if m.status == "active":
+        return _to_response(m)
+    if m.validated_rules_hash != _rules_fingerprint(m):
+        raise RCHError(
+            status_code=400,
+            error_category="validation_error",
+            code="mapping_dry_run_required",
+            message="Run a passing dry-run for this mapping version before activation.",
         )
 
     others = (
@@ -585,7 +611,11 @@ def test_mapping(
     db: Session, ctx: TenantContext, mapping_id: uuid.UUID, payload: TestMappingRequest
 ) -> TestMappingResponse:
     m = _get_mapping(db, ctx.organization_id, mapping_id)
-    return execute_mapping_rules(m.canonical_entity_type, m.rules, payload.sample_payload)
+    db.refresh(m, with_for_update=True)
+    result = execute_mapping_rules(m.canonical_entity_type, m.rules, payload.sample_payload)
+    m.validated_rules_hash = _rules_fingerprint(m) if result.valid else None
+    db.commit()
+    return result
 
 
 def list_mappings(

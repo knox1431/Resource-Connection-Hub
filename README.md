@@ -55,9 +55,24 @@ Modular monolith with strict module boundaries:
    # Scheduler
    cd backend && .venv/bin/python -m app.scheduler
    # Frontend
-   cd frontend && npm run dev
+   cd frontend/tenant && npm run dev
+   # In a separate terminal
+   cd frontend/super-admin && npm run dev
    ```
 4. See [docs/IMPLEMENTATION_REPORT.md](./docs/IMPLEMENTATION_REPORT.md) for verified test evidence, security controls, and remaining production-hardening work.
+
+### Running both portals with Compose
+
+Tenant uses port 3000 and Super Admin uses port 3001. Stop any local Next.js process occupying either port before starting its container. The app profile includes the Local Test Provider and uses local-development credentials.
+
+```bash
+docker compose up -d --wait postgres redis rabbitmq
+docker compose --profile app build backend tenant super-admin test-provider
+docker compose --profile app run --rm --no-deps backend alembic upgrade head
+docker compose --profile app up -d --no-build backend worker scheduler test-provider tenant super-admin
+```
+
+The API, worker, and scheduler use the same `RCH_BACKEND_IMAGE` tag. Build that tag once per release and migrate the intended database before recreating the three processes. Set `NEXT_PUBLIC_API_BASE_URL` before building the frontend images when a browser should connect to a different API origin. Apply the matching CORS origins at the backend.
 
 ## Provider Adapters (Stage 3A / 3B / 3C)
 

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import uuid
+
 import httpx
 from fastapi.testclient import TestClient
 
@@ -93,6 +95,17 @@ def test_order_to_procurement_workflow_approval_enforcement_and_compensation(
     headers, conn_id, order_id, vendor_id = _setup_o2p_scenario(client, test_provider_url)
     org_id = headers["X-Organization-ID"]
 
+    from app.core.database import get_session_factory
+    from app.modules.canonical_model.models import ExternalRecordLink
+
+    with get_session_factory()() as db:
+        db.add(ExternalRecordLink(
+            organization_id=uuid.UUID(org_id), connection_id=uuid.UUID(conn_id),
+            canonical_entity_type="vendor", canonical_entity_id=uuid.UUID(vendor_id),
+            external_resource="vendors", external_record_id="LOCAL-SUPPLIER-1",
+        ))
+        db.commit()
+
     # Add an operator (non-approver) to test approval gate RBAC enforcement
     client.post(
         "/api/v1/memberships",
@@ -110,6 +123,17 @@ def test_order_to_procurement_workflow_approval_enforcement_and_compensation(
     ).json()["access_token"]
     op_headers = auth_headers(op_token, org_id)
 
+    assigned = client.post("/api/v1/memberships", headers=headers, json={
+        "email": "assigned-wf@example.com", "full_name": "Assigned Approver",
+        "password": "ApproverFixturePassword1!", "role": "approver",
+    })
+    assert assigned.status_code == 201, assigned.text
+    assigned_id = assigned.json()["user_id"]
+    assigned_login = client.post("/api/v1/auth/login", json={
+        "email": "assigned-wf@example.com", "password": "ApproverFixturePassword1!",
+    })
+    assigned_headers = auth_headers(assigned_login.json()["access_token"], org_id)
+
     # 1. Operator starts Order-to-Procurement workflow
     started = client.post(
         "/api/v1/workflows/order-to-procurement",
@@ -118,7 +142,7 @@ def test_order_to_procurement_workflow_approval_enforcement_and_compensation(
             "sales_order_id": order_id,
             "inventory_connection_id": conn_id,
             "procurement_connection_id": conn_id,
-            "vendor_id": vendor_id,
+            "approver_user_id": assigned_id,
         },
     )
     assert started.status_code == 201, started.text
@@ -128,6 +152,9 @@ def test_order_to_procurement_workflow_approval_enforcement_and_compensation(
     assert wf["context_payload"]["shortage_qty"] == 7.0
     assert wf["steps"][1]["status"] == "completed"
     assert wf["steps"][1]["external_operation_ref"] is not None
+    assert wf["context_payload"]["vendor_id"] == vendor_id
+    assert wf["steps"][2]["output_payload"]["vendor_selection"] == "recommended"
+    assert wf["steps"][2]["output_payload"]["vendor_name"] == "Acme Valves Supplier"
     assert wf["steps"][3]["status"] == "awaiting_approval"
 
     # 2. Operator CANNOT approve the procurement approval gate (403 Forbidden!)
@@ -138,15 +165,20 @@ def test_order_to_procurement_workflow_approval_enforcement_and_compensation(
     )
     assert denied.status_code == 403
 
-    # 3. Approver/Owner approves -> submits external PO -> workflow completes!
+    not_assigned = client.post(
+        f"/api/v1/workflows/executions/{wf['id']}/approve", headers=headers, json={"decision": "approve"}
+    )
+    assert not_assigned.status_code == 403
+
+    # 3. The assigned approver authorizes the purchase order.
     approved = client.post(
         f"/api/v1/workflows/executions/{wf['id']}/approve",
-        headers=headers,
+        headers=assigned_headers,
         json={"decision": "approve", "notes": "Budget approved for shortage of 7 units"},
     )
     assert approved.status_code == 200, approved.text
     done = approved.json()
-    assert done["status"] == "completed"
+    assert done["status"] == "awaiting_receipt"
     assert done["steps"][4]["status"] == "completed"
     assert done["steps"][4]["external_operation_ref"] is not None
 

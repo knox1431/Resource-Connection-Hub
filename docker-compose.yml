@@ -53,10 +53,15 @@ services:
     profiles: ["app", "test"]
 
   backend:
+    image: ${RCH_BACKEND_IMAGE:-rch-backend:local}
     build:
       context: ./backend
     container_name: rch-backend
     environment:
+      RCH_ENV: ${RCH_ENV:-development}
+      RCH_JWT_AUDIENCE_TENANT: ${RCH_JWT_AUDIENCE_TENANT:-rch-tenant-portal}
+      RCH_JWT_AUDIENCE_ADMIN: ${RCH_JWT_AUDIENCE_ADMIN:-rch-super-admin}
+      RCH_CORS_ORIGINS: ${RCH_CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000,http://localhost:3001,http://127.0.0.1:3001}
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-rch}:${POSTGRES_PASSWORD:-rch_dev_password_change_me}@postgres:5432/${POSTGRES_DB:-rch}
       REDIS_URL: redis://redis:6379/0
       RABBITMQ_URL: amqp://${RABBITMQ_USER:-rch}:${RABBITMQ_PASSWORD:-rch_dev_password_change_me}@rabbitmq:5672/
@@ -67,6 +72,11 @@ services:
       OTEL_SERVICE_NAME: rch-backend
     ports:
       - "8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=4).close()"]
+      interval: 15s
+      timeout: 6s
+      retries: 4
     depends_on:
       postgres:
         condition: service_healthy
@@ -77,11 +87,13 @@ services:
     profiles: ["app"]
 
   worker:
+    image: ${RCH_BACKEND_IMAGE:-rch-backend:local}
     build:
       context: ./backend
     container_name: rch-worker
     command: ["python", "-m", "app.worker"]
     environment:
+      RCH_ENV: ${RCH_ENV:-development}
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-rch}:${POSTGRES_PASSWORD:-rch_dev_password_change_me}@postgres:5432/${POSTGRES_DB:-rch}
       REDIS_URL: redis://redis:6379/0
       RABBITMQ_URL: amqp://${RABBITMQ_USER:-rch}:${RABBITMQ_PASSWORD:-rch_dev_password_change_me}@rabbitmq:5672/
@@ -100,11 +112,13 @@ services:
     profiles: ["app"]
 
   scheduler:
+    image: ${RCH_BACKEND_IMAGE:-rch-backend:local}
     build:
       context: ./backend
     container_name: rch-scheduler
     command: ["python", "-m", "app.scheduler"]
     environment:
+      RCH_ENV: ${RCH_ENV:-development}
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-rch}:${POSTGRES_PASSWORD:-rch_dev_password_change_me}@postgres:5432/${POSTGRES_DB:-rch}
       REDIS_URL: redis://redis:6379/0
       RABBITMQ_URL: amqp://${RABBITMQ_USER:-rch}:${RABBITMQ_PASSWORD:-rch_dev_password_change_me}@rabbitmq:5672/
@@ -122,16 +136,28 @@ services:
         condition: service_healthy
     profiles: ["app"]
 
-  frontend:
+  tenant:
     build:
-      context: ./frontend
-    container_name: rch-frontend
-    environment:
-      NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://localhost:8000}
+      context: ./frontend/tenant
+      args:
+        NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://localhost:8000}
     ports:
       - "3000:3000"
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
+    profiles: ["app"]
+
+  super-admin:
+    build:
+      context: ./frontend/super-admin
+      args:
+        NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://localhost:8000}
+    ports:
+      - "3001:3001"
+    depends_on:
+      backend:
+        condition: service_healthy
     profiles: ["app"]
 
 volumes:

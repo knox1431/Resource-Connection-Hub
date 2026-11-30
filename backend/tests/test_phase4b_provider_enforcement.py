@@ -3,6 +3,7 @@ from __future__ import annotations
 from unittest.mock import patch
 import uuid
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.core.database import get_session_factory
@@ -23,6 +24,7 @@ def _create_provider_with_custom_resources(
     extra_resources: list[dict],
     extra_config: dict | None = None,
     credentials: dict | None = None,
+    auth_method: str | None = None,
     elevate_manifest_rw: bool = False,
 ) -> tuple[dict[str, str], str]:
     tenant = register_tenant(client, org_name=f"P4B Org {uuid.uuid4().hex[:6]}")
@@ -45,7 +47,7 @@ def _create_provider_with_custom_resources(
         json={
             "connector_manifest_id": m.json()["id"],
             "name": f"P4B {adapter.provider_metadata().adapter_key} {uuid.uuid4().hex[:4]}",
-            "auth_method": adapter.provider_metadata().supported_auth_methods[0],
+            "auth_method": auth_method or adapter.provider_metadata().supported_auth_methods[0],
             "base_url": base_url,
             "extra_config": extra_config or {},
         },
@@ -71,6 +73,21 @@ def _create_provider_with_custom_resources(
     )
     assert act.status_code == 200, act.text
     return headers, conn_id
+
+
+@pytest.fixture(autouse=True)
+def fixture_provider_dns(monkeypatch):
+    """Resolve only the mocked provider host. Keep the real destination policy active."""
+    import socket
+
+    resolve = socket.getaddrinfo
+
+    def fixture_lookup(host, port, *args, **kwargs):
+        if host == "provider.fixture.test":
+            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("93.184.215.14", port))]
+        return resolve(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", fixture_lookup)
 
 
 def test_1_and_9_hubspot_mutations_rejected_before_http_even_if_manifest_elevated(
@@ -106,7 +123,7 @@ def test_2_erpnext_mutations_rejected_before_http(client: TestClient) -> None:
     headers, conn_id = _create_provider_with_custom_resources(
         client,
         adapter=ErpNextVmsAdapter(),
-        base_url="https://example.com",
+        base_url="https://provider.fixture.test",
         credentials={"api_key": "k", "api_secret": "s"},
         extra_resources=[
             {"name": "create_purchase_order", "method": "POST", "path": "/api/resource/Purchase%20Order"},
@@ -131,7 +148,7 @@ def test_3_and_4_odoo_search_read_allowed_while_mutations_rejected(client: TestC
     headers, conn_id = _create_provider_with_custom_resources(
         client,
         adapter=OdooImsAdapter(),
-        base_url="https://example.com",
+        base_url="https://provider.fixture.test",
         extra_config={"database": "rch_odoo", "hosting_type": "self_hosted_community"},
         credentials={"username": "admin@example.com", "api_key": "odoo-key"},
         extra_resources=[
@@ -281,6 +298,7 @@ def test_7_and_8_and_9_unknown_connector_impersonation_and_rbac(
     # 9: In non-dev/test env, production adapter key cannot be registered with is_test_provider=True
     monkeypatch.setenv("RCH_ENV", "production")
     monkeypatch.setenv("RCH_JWT_SECRET", "prod-test-secret-at-least-32-bytes-long-12345")
+    monkeypatch.setenv("RCH_CORS_ORIGINS", "https://app.rch.com,https://admin.rch.com")
     get_settings.cache_clear()
     try:
         prod_tenant = register_tenant(client, org_name=f"P4B Prod {uuid.uuid4().hex[:6]}")
@@ -295,6 +313,7 @@ def test_7_and_8_and_9_unknown_connector_impersonation_and_rbac(
     finally:
         monkeypatch.setenv("RCH_ENV", "test")
         monkeypatch.delenv("RCH_JWT_SECRET", raising=False)
+        monkeypatch.delenv("RCH_CORS_ORIGINS", raising=False)
         get_settings.cache_clear()
 
     # 7: Unknown production connector key fails closed at execution time
@@ -309,7 +328,7 @@ def test_7_and_8_and_9_unknown_connector_impersonation_and_rbac(
             "connector_manifest_id": m.json()["id"],
             "name": "Unknown Prod Conn",
             "auth_method": "bearer_token",
-            "base_url": "https://example.com",
+            "base_url": "https://provider.fixture.test",
         },
     )
     assert c.status_code == 201
@@ -318,7 +337,7 @@ def test_7_and_8_and_9_unknown_connector_impersonation_and_rbac(
         f"/api/v1/connections/{conn_id}/definitions",
         headers=headers,
         json={
-            "base_url": "https://example.com",
+            "base_url": "https://provider.fixture.test",
             "resources": [{"name": "list_contacts", "method": "GET", "path": "/contacts"}],
         },
     )
@@ -401,7 +420,7 @@ def test_4b1_unknown_connector_test_flags_and_tenant_isolation(
             "connector_manifest_id": m.json()["id"],
             "name": "Unknown Flagged Conn",
             "auth_method": "bearer_token",
-            "base_url": "https://example.com",
+            "base_url": "https://provider.fixture.test",
         },
     )
     assert c.status_code == 201
@@ -410,7 +429,7 @@ def test_4b1_unknown_connector_test_flags_and_tenant_isolation(
         f"/api/v1/connections/{conn_id}/definitions",
         headers=headers_a,
         json={
-            "base_url": "https://example.com",
+            "base_url": "https://provider.fixture.test",
             "resources": [{"name": "create_customer", "method": "POST", "path": "/api/customers"}],
         },
     )
@@ -463,8 +482,9 @@ def test_4b1_generic_rest_mutations_ssrf_and_redirect_blocking(
     headers, conn_id = _create_provider_with_custom_resources(
         client,
         adapter=GenericRestProviderAdapter(),
-        base_url="https://example.com",
+        base_url="https://provider.fixture.test",
         credentials={"api_key": "gen-api-key"},
+        auth_method="api_key",
         extra_resources=[
             {"name": "create_customer", "method": "POST", "path": "/api/customers"},
             {"name": "delete_customer", "method": "DELETE", "path": "/api/customers/{ext_id}"},
@@ -529,7 +549,7 @@ def test_4b1_generic_rest_mutations_ssrf_and_redirect_blocking(
     redirect_resp = httpx.Response(
         302,
         headers={"Location": "http://169.254.169.254/latest/meta-data"},
-        request=httpx.Request("POST", "https://example.com/api/customers"),
+        request=httpx.Request("POST", "https://provider.fixture.test/api/customers"),
     )
     with patch("httpx.Client.stream", return_value=nullcontext(redirect_resp)):
         r_redir = client.post(

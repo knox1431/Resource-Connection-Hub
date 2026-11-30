@@ -34,6 +34,19 @@ def test_production_rejects_default_secret_without_exposing_it() -> None:
     assert "dev-only-jwt-secret" not in msg
 
 
+def test_production_rejects_default_encryption_key_without_exposing_it() -> None:
+    with pytest.raises(ValueError) as exc_info:
+        Settings(
+            RCH_ENV="production",
+            RCH_JWT_SECRET="prod-strong-jwt-signing-key-32-bytes-minimum-ok",
+            RCH_CORS_ORIGINS="https://app.example.test,https://admin.example.test",
+            _env_file=None,
+        )
+    msg = str(exc_info.value)
+    assert "default development key" in msg
+    assert "AAAAAAAAAAAAAAAA" not in msg
+
+
 def test_production_rejects_short_secret() -> None:
     short_secret = "too-short-secret-under-32-bytes"
     assert len(short_secret.encode("utf-8")) < 32
@@ -46,10 +59,26 @@ def test_production_rejects_short_secret() -> None:
 
 def test_production_accepts_strong_secret() -> None:
     strong_secret = "prod-strong-jwt-signing-key-32-bytes-minimum-ok"
-    s = Settings(RCH_ENV="Production", RCH_JWT_SECRET=strong_secret, _env_file=None)
+    s = Settings(
+        RCH_ENV="Production",
+        RCH_JWT_SECRET=strong_secret,
+        RCH_ENCRYPTION_KEY="prod-fernet-key-for-test-placeholder",
+        RCH_CORS_ORIGINS="https://app.example.test,https://admin.example.test",
+        _env_file=None,
+    )
     assert s.rch_jwt_secret == strong_secret
     assert s.rch_jwt_issuer == "rch-api"
-    assert s.rch_jwt_audience == "rch-clients"
+    assert s.rch_jwt_audience_tenant == "rch-tenant-portal"
+    assert s.rch_jwt_audience_admin == "rch-super-admin"
+
+
+def test_production_requires_explicit_cors_origins() -> None:
+    with pytest.raises(ValueError, match="RCH_CORS_ORIGINS must be explicitly configured"):
+        Settings(
+            RCH_ENV="production",
+            RCH_JWT_SECRET="prod-strong-jwt-signing-key-32-bytes-minimum-ok",
+            _env_file=None,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -76,7 +105,7 @@ def test_created_token_contains_all_required_claims_and_15m_exp(monkeypatch) -> 
         assert claims["email"] == "sec@example.com"
         assert claims["org_id"] == str(org_id)
         assert claims["iss"] == "rch-api"
-        assert claims["aud"] == "rch-clients"
+        assert claims["aud"] == "rch-tenant-portal"
         assert claims["token_type"] == "access"
         uuid.UUID(claims["jti"])
         assert claims["exp"] - claims["iat"] == 15 * 60
@@ -101,7 +130,7 @@ def test_jwt_validation_rejects_bad_issuer_audience_missing_claims_type_exp_sig_
             "email": "u@example.com",
             "org_id": str(uuid.uuid4()),
             "iss": settings.rch_jwt_issuer,
-            "aud": settings.rch_jwt_audience,
+            "aud": settings.rch_jwt_audience_tenant,
             "jti": str(uuid.uuid4()),
             "token_type": "access",
             "iat": int(now.timestamp()),

@@ -11,12 +11,15 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.database import utcnow
-from app.core.errors import NotFoundError, RCHError
-from app.core.security import TenantContext
+from app.core.errors import ForbiddenError, NotFoundError, RCHError
+from app.core.security import APPROVER_ROLES, TenantContext
 from app.core.telemetry import get_correlation_id
 from app.modules.audit.service import record_audit_event
 from app.modules.canonical_model.models import (
     CANONICAL_SCHEMA_VERSION,
+    ExternalRecordLink,
+    GoodsReceipt,
+    GoodsReceiptLine,
     InventoryBalance,
     InventoryLocation,
     Product,
@@ -28,8 +31,10 @@ from app.modules.canonical_model.models import (
     SalesOrder,
     SalesOrderLine,
     StockMovement,
+    Vendor,
 )
 from app.modules.connector_registry.models import ConnectorManifest
+from app.modules.identity.models import Membership, User
 from app.modules.integration_engine.models import IntegrationConnection
 from app.modules.integration_engine.schemas import ExecuteRequestInput
 from app.modules.integration_engine.service import (
@@ -557,6 +562,15 @@ def _run_reserve_stock_step(
                 err_cfg = dict(locked_exec.context_payload or {})
                 err_cfg["line_reservations"] = line_plans
                 locked_exec.context_payload = err_cfg
+                from app.modules.telegram.service import notify_tenant_event
+
+                notify_tenant_event(
+                    db,
+                    organization_id=ctx.organization_id,
+                    category="workflow_conflict",
+                    title="Workflow Exception",
+                    message=f"Workflow {locked_exec.id} entered '{locked_exec.status}': {locked_exec.error_message}",
+                )
                 record_audit_event(
                     db,
                     organization_id=ctx.organization_id,
@@ -684,11 +698,56 @@ def _run_shortage_and_approval_gate(
         execution.status = "completed"
         execution.checkpoint_step_index = 5
         execution.completed_at = utcnow()
+        so_id_str = (execution.context_payload or {}).get("sales_order_id")
+        order = (
+            db.execute(
+                select(SalesOrder)
+                .where(SalesOrder.id == uuid.UUID(str(so_id_str)), SalesOrder.organization_id == ctx.organization_id)
+                .with_for_update()
+            ).scalar_one_or_none()
+            if so_id_str
+            else None
+        )
+        if order is not None and order.status not in ("cancelled", "failed"):
+            order.status = "inventory_reserved"
+        from app.modules.telegram.service import notify_tenant_event
+
+        notify_tenant_event(
+            db,
+            organization_id=ctx.organization_id,
+            category="workflow_completed",
+            title="Workflow Completed",
+            message=f"Workflow {execution.id} completed (inventory reserved).",
+        )
         db.commit()
         return
 
     if cfg.get("purchase_request_id"):
         return
+
+    procurement_connection_id = uuid.UUID(cfg["procurement_connection_id"])
+    preferred_vendor_id = uuid.UUID(cfg["vendor_id"]) if cfg.get("vendor_id") else None
+    order = db.get(SalesOrder, uuid.UUID(cfg["sales_order_id"]))
+    order_currency = order.currency if order is not None else "USD"
+    vendor_query = (
+        select(Vendor)
+        .join(ExternalRecordLink, ExternalRecordLink.canonical_entity_id == Vendor.id)
+        .where(
+            Vendor.organization_id == ctx.organization_id,
+            Vendor.status == "active",
+            ExternalRecordLink.organization_id == ctx.organization_id,
+            ExternalRecordLink.connection_id == procurement_connection_id,
+            ExternalRecordLink.canonical_entity_type == "vendor",
+        )
+        .order_by((Vendor.currency == order_currency).desc().nulls_last(), Vendor.vendor_code, Vendor.id)
+        .limit(1)
+    )
+    if preferred_vendor_id:
+        vendor = db.get(Vendor, preferred_vendor_id)
+    else:
+        vendor = db.scalars(vendor_query).first()
+    if vendor is not None:
+        cfg["vendor_id"] = str(vendor.id)
 
     # Create Purchase Request + N PurchaseRequestLines for all shortages
     total_est = sum(
@@ -699,11 +758,11 @@ def _run_shortage_and_approval_gate(
     pr = PurchaseRequest(
         organization_id=ctx.organization_id,
         sales_order_id=uuid.UUID(cfg["sales_order_id"]),
-        vendor_id=uuid.UUID(cfg["vendor_id"]) if cfg.get("vendor_id") else None,
+        vendor_id=vendor.id if vendor is not None else None,
         request_number=pr_num,
         status="pending_approval",
         total_estimated_amount=total_est,
-        currency="USD",
+        currency=order_currency,
         schema_version=CANONICAL_SCHEMA_VERSION,
     )
     db.add(pr)
@@ -725,6 +784,8 @@ def _run_shortage_and_approval_gate(
     step2.completed_at = utcnow()
     step2.output_payload = {
         "purchase_request_id": str(pr.id),
+        "vendor_name": vendor.name if vendor is not None else None,
+        "vendor_selection": "selected" if preferred_vendor_id else "recommended" if vendor else None,
         "request_number": pr_num,
         "shortage_qty": float(shortage_qty),
         "line_count": len(shortage_lines),
@@ -741,6 +802,19 @@ def _run_shortage_and_approval_gate(
     execution.checkpoint_step_index = 3
     execution.status = "awaiting_approval"
 
+    so_id_str = (execution.context_payload or {}).get("sales_order_id")
+    order = (
+        db.execute(
+            select(SalesOrder)
+            .where(SalesOrder.id == uuid.UUID(str(so_id_str)), SalesOrder.organization_id == ctx.organization_id)
+            .with_for_update()
+        ).scalar_one_or_none()
+        if so_id_str
+        else None
+    )
+    if order is not None and order.status not in ("cancelled", "failed", "fulfilled"):
+        order.status = "awaiting_procurement"
+
     record_audit_event(
         db,
         organization_id=ctx.organization_id,
@@ -754,6 +828,35 @@ def _run_shortage_and_approval_gate(
     )
     db.commit()
 
+    from app.modules.telegram.service import notify_tenant_event
+
+    notify_tenant_event(
+        db,
+        organization_id=ctx.organization_id,
+        category="inventory_shortage",
+        title="Inventory Shortage Detected",
+        message=f"Purchase Request {pr_num} created for workflow {execution.id}.",
+    )
+    notify_tenant_event(
+        db,
+        organization_id=ctx.organization_id,
+        category="procurement_approval",
+        recipient_user_id=uuid.UUID(cfg["approver_user_id"]) if cfg.get("approver_user_id") else None,
+        title="Procurement Approval Required",
+        message=(
+            f"PR {pr_num} awaits approval for {shortage_qty} units. "
+            f"Supplier: {vendor.name if vendor else 'not selected'}. Workflow {execution.id}."
+        ),
+        inline_buttons=[
+            [
+                {"text": "Approve", "callback_data": f"wf_approve:{execution.id}"},
+                {"text": "Reject", "callback_data": f"wf_reject:{execution.id}"},
+            ]
+        ],
+    )
+
+    db.commit()
+
 
 def _run_submit_purchase_order_step(
     db: Session,
@@ -762,13 +865,42 @@ def _run_submit_purchase_order_step(
     *,
     reconcile_first: bool = False,
 ) -> None:
-    cfg = execution.context_payload
-    step4 = _get_step(db, execution.id, 4)
-    proc_conn_id = uuid.UUID(cfg["procurement_connection_id"])
-    pr = db.get(PurchaseRequest, uuid.UUID(cfg["purchase_request_id"]))
+    # ------------------------------------------------------------------
+    # Stage 1 — Claim PO submission in global lock order (PO -> PR -> SO -> WF)
+    # ------------------------------------------------------------------
+    cfg = dict(execution.context_payload or {})
+    pr_id_str = cfg.get("purchase_request_id")
+    so_id_str = cfg.get("sales_order_id")
+    pr_uuid = uuid.UUID(str(pr_id_str)) if pr_id_str else None
+    so_uuid = uuid.UUID(str(so_id_str)) if so_id_str else None
+
+    existing_po: PurchaseOrderReference | None = None
+    if pr_uuid is not None:
+        existing_po = db.execute(
+            select(PurchaseOrderReference)
+            .where(
+                PurchaseOrderReference.organization_id == ctx.organization_id,
+                PurchaseOrderReference.purchase_request_id == pr_uuid,
+            )
+            .order_by(PurchaseOrderReference.created_at.asc())
+            .with_for_update()
+        ).scalar_one_or_none()
+
+    pr = (
+        db.execute(
+            select(PurchaseRequest)
+            .where(
+                PurchaseRequest.id == pr_uuid,
+                PurchaseRequest.organization_id == ctx.organization_id,
+            )
+            .with_for_update()
+        ).scalar_one_or_none()
+        if pr_uuid is not None
+        else None
+    )
     assert pr is not None
 
-    pr_lines = (
+    pr_lines = list(
         db.execute(
             select(PurchaseRequestLine)
             .where(
@@ -776,63 +908,339 @@ def _run_submit_purchase_order_step(
                 PurchaseRequestLine.purchase_request_id == pr.id,
             )
             .order_by(PurchaseRequestLine.created_at.asc(), PurchaseRequestLine.id.asc())
+            .with_for_update()
         )
         .scalars()
         .all()
     )
 
+    order = (
+        db.execute(
+            select(SalesOrder)
+            .where(
+                SalesOrder.id == so_uuid,
+                SalesOrder.organization_id == ctx.organization_id,
+            )
+            .with_for_update()
+        ).scalar_one_or_none()
+        if so_uuid is not None
+        else None
+    )
+
+    execution = db.execute(
+        select(WorkflowExecution)
+        .where(
+            WorkflowExecution.id == execution.id,
+            WorkflowExecution.organization_id == ctx.organization_id,
+        )
+        .execution_options(populate_existing=True)
+        .with_for_update()
+    ).scalar_one()
+    cfg = dict(execution.context_payload or {})
+    step4 = _get_step(db, execution.id, 4)
+    proc_conn_id = uuid.UUID(cfg["procurement_connection_id"])
+    po_idem_key = cfg.get("po_creation_idempotency_key") or step4.idempotency_key
+
+    # Reuse existing PurchaseOrderReference if already persisted (e.g. crash before WF status update)
+    if existing_po is not None:
+        existing_pols = list(
+            db.execute(
+                select(PurchaseOrderLine).where(
+                    PurchaseOrderLine.organization_id == ctx.organization_id,
+                    PurchaseOrderLine.purchase_order_id == existing_po.id,
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if not existing_pols:
+            for ln in pr_lines:
+                db.add(
+                    PurchaseOrderLine(
+                        organization_id=ctx.organization_id,
+                        purchase_order_id=existing_po.id,
+                        product_id=ln.product_id,
+                        sku=ln.sku,
+                        quantity=ln.quantity,
+                        unit_price=ln.estimated_unit_cost,
+                        line_total=ln.quantity * ln.estimated_unit_cost,
+                        schema_version=CANONICAL_SCHEMA_VERSION,
+                    )
+                )
+        if pr.status not in ("partially_received", "fulfilled", "cancelled"):
+            pr.status = "ordered"
+        step4.status = "completed"
+        step4.external_operation_ref = existing_po.external_po_id
+        step4.error_category = None
+        step4.error_message = None
+        step4.completed_at = step4.completed_at or utcnow()
+        step4.output_payload = {
+            "purchase_order_reference_id": str(existing_po.id),
+            "po_number": existing_po.po_number,
+            "external_po_id": existing_po.external_po_id,
+            "recovered_via_reconciliation": True,
+        }
+        cfg["purchase_order_id"] = str(existing_po.id)
+        cfg["external_po_id"] = existing_po.external_po_id
+        cfg["po_submission_state"] = "confirmed"
+        cfg["po_creation_idempotency_key"] = po_idem_key
+        execution.context_payload = cfg
+        if execution.status not in ("partially_received", "completed", "compensated"):
+            execution.status = "awaiting_receipt"
+            execution.checkpoint_step_index = 5
+            execution.completed_at = None
+            execution.error_message = None
+        if order is not None and order.status not in ("cancelled", "failed", "inventory_reserved", "partially_procured"):
+            order.status = "awaiting_procurement"
+        db.commit()
+        return
+
+    if cfg.get("po_submission_state") == "in_progress" and _is_fresh_pending(cfg.get("po_submission_started_at")):
+        db.commit()
+        raise RCHError(
+            status_code=409,
+            error_category="conflict",
+            code="po_submission_in_progress",
+            message="Purchase order submission is currently in progress for this workflow execution.",
+        )
+
+    conn = db.get(IntegrationConnection, proc_conn_id)
+    manifest = db.get(ConnectorManifest, conn.connector_manifest_id) if conn is not None else None
+    po_caps = (manifest.read_write_capabilities.get("purchase_orders") or {}) if manifest else {}
+
+    if len(pr_lines) > 1 and po_caps.get("multi_line") is False:
+        step4.status = "failed"
+        step4.error_category = "unsupported_capability"
+        step4.error_message = "Procurement connector manifest does not support multi-line purchase order submission."
+        cfg["po_submission_state"] = "failed"
+        execution.context_payload = cfg
+        execution.status = "failed"
+        execution.error_message = step4.error_message
+        record_audit_event(
+            db,
+            organization_id=ctx.organization_id,
+            actor_user_id=ctx.user_id,
+            connection_id=proc_conn_id,
+            workflow_execution_id=execution.id,
+            correlation_id=execution.correlation_id,
+            operation="workflow.step.submit_po",
+            result="failure",
+            error_category="unsupported_capability",
+            message=step4.error_message,
+        )
+        db.commit()
+        return
+
+    # Check if external_po_id was already captured before a DB commit failure (Crash Point 4)
+    known_ext_po_id = cfg.get("external_po_id")
+    needs_lookup = bool(
+        not known_ext_po_id
+        and (
+            reconcile_first
+            or cfg.get("po_submission_state") in ("in_progress", "uncertain", "reconciliation_required")
+        )
+    )
+
+    reconcile_res_name = cfg.get("purchase_order_reconcile_resource_name")
+    defn = get_active_definition_or_400(db, ctx.organization_id, proc_conn_id) if conn is not None else None
+    reconcile_resource = (
+        next(
+            (
+                r
+                for r in (defn.resources or [])
+                if r.get("name") == reconcile_res_name and str(r.get("method", "")).upper() == "GET"
+            ),
+            None,
+        )
+        if defn is not None and reconcile_res_name
+        else None
+    )
+    supports_po_read = bool(po_caps.get("read", False))
+    if reconcile_resource is not None and "supports_client_ref_lookup" in reconcile_resource:
+        supports_client_ref_lookup = bool(reconcile_resource["supports_client_ref_lookup"])
+    elif "supports_client_ref_lookup" in po_caps:
+        supports_client_ref_lookup = bool(po_caps["supports_client_ref_lookup"])
+    else:
+        supports_client_ref_lookup = bool(manifest.is_test_provider) if manifest else False
+
+    if reconcile_resource is not None and "authoritative_404_absence" in reconcile_resource:
+        authoritative_404_absence = bool(reconcile_resource["authoritative_404_absence"])
+    elif "authoritative_404_absence" in po_caps:
+        authoritative_404_absence = bool(po_caps["authoritative_404_absence"])
+    else:
+        authoritative_404_absence = bool(manifest.is_test_provider) if manifest else False
+
+    po_lookup_supported = bool(reconcile_resource is not None and supports_po_read and supports_client_ref_lookup)
+
+    if needs_lookup and not po_lookup_supported:
+        cfg["po_submission_state"] = "needs_human_intervention"
+        step4.status = "needs_human_intervention"
+        step4.error_category = "reconciliation_required"
+        step4.error_message = (
+            "External PO creation outcome is uncertain and provider client-reference lookup is unavailable; "
+            "human intervention required."
+        )
+        execution.context_payload = cfg
+        execution.status = "needs_human_intervention"
+        execution.error_message = step4.error_message
+        record_audit_event(
+            db,
+            organization_id=ctx.organization_id,
+            actor_user_id=ctx.user_id,
+            connection_id=proc_conn_id,
+            workflow_execution_id=execution.id,
+            correlation_id=execution.correlation_id,
+            operation="workflow.step.submit_po.reconcile",
+            result="failure",
+            error_category="reconciliation_required",
+            message=step4.error_message,
+        )
+        db.commit()
+        return
+
+    # Persist durable in-progress claim and release all DB locks BEFORE external HTTP calls
     step4.status = "running"
     step4.attempt_count += 1
     step4.external_connection_id = proc_conn_id
     step4.started_at = step4.started_at or utcnow()
-    db.flush()
+    cfg["po_submission_state"] = "confirmed" if known_ext_po_id else "in_progress"
+    cfg["po_submission_started_at"] = utcnow().isoformat()
+    cfg["po_creation_idempotency_key"] = po_idem_key
+    execution.context_payload = cfg
+    db.commit()
 
-    if len(pr_lines) > 1:
-        conn = db.get(IntegrationConnection, proc_conn_id)
-        manifest = db.get(ConnectorManifest, conn.connector_manifest_id) if conn is not None else None
-        po_caps = (manifest.read_write_capabilities.get("purchase_orders") or {}) if manifest else {}
-        if po_caps.get("multi_line") is False:
-            step4.status = "failed"
-            step4.error_category = "unsupported_capability"
-            step4.error_message = "Procurement connector manifest does not support multi-line purchase order submission."
-            execution.status = "failed"
-            execution.error_message = step4.error_message
-            record_audit_event(
-                db,
-                organization_id=ctx.organization_id,
-                actor_user_id=ctx.user_id,
-                connection_id=proc_conn_id,
-                workflow_execution_id=execution.id,
-                correlation_id=execution.correlation_id,
-                operation="workflow.step.submit_po",
-                result="failure",
-                error_category="unsupported_capability",
-                message=step4.error_message,
-            )
-            db.commit()
-            return
+    # ------------------------------------------------------------------
+    # Stage 1.5 & Stage 2 — External lookup & PO creation (outside DB locks)
+    # ------------------------------------------------------------------
+    ext_po_id: str | None = str(known_ext_po_id) if known_ext_po_id else None
+    reconciled_existing = bool(known_ext_po_id)
 
-    ext_po_id: str | None = None
-    reconciled_existing = False
-    if reconcile_first:
+    if ext_po_id is None and needs_lookup:
+        allow_retry_create = False
         try:
             probe = execute_connection_request(
                 db,
                 ctx,
                 proc_conn_id,
                 ExecuteRequestInput(
-                    resource_name=cfg["purchase_order_reconcile_resource_name"],
-                    path_params={"ext_id": step4.idempotency_key},
+                    resource_name=reconcile_res_name,
+                    path_params={"ext_id": po_idem_key},
                 ),
             )
             if isinstance(probe.data, dict) and probe.data.get("ext_id"):
                 ext_po_id = str(probe.data["ext_id"])
                 reconciled_existing = True
-        except RCHError:
-            reconciled_existing = False
+            else:
+                # Malformed lookup response -> escalate to human intervention, do NOT blindly create
+                locked_exec = db.execute(
+                    select(WorkflowExecution)
+                    .where(
+                        WorkflowExecution.id == execution.id,
+                        WorkflowExecution.organization_id == ctx.organization_id,
+                    )
+                    .with_for_update()
+                ).scalar_one()
+                locked_step4 = _get_step(db, execution.id, 4)
+                err_cfg = dict(locked_exec.context_payload or {})
+                err_cfg["po_submission_state"] = "needs_human_intervention"
+                locked_exec.context_payload = err_cfg
+                locked_step4.status = "needs_human_intervention"
+                locked_step4.error_category = "malformed_response"
+                locked_step4.error_message = "PO lookup returned no external PO identifier."
+                locked_exec.status = "needs_human_intervention"
+                locked_exec.error_message = locked_step4.error_message
+                from app.modules.telegram.service import notify_tenant_event
 
-    if not reconciled_existing:
+                notify_tenant_event(
+                    db,
+                    organization_id=ctx.organization_id,
+                    category="workflow_conflict",
+                    title="Workflow Exception",
+                    message=f"Workflow {locked_exec.id} entered '{locked_exec.status}': {locked_exec.error_message}",
+                )
+                db.commit()
+                return
+        except RCHError as exc:
+            is_404 = exc.status_code == 404 or exc.details.get("upstream_status") == 404
+            if is_404 and authoritative_404_absence:
+                allow_retry_create = True
+            else:
+                locked_exec = db.execute(
+                    select(WorkflowExecution)
+                    .where(
+                        WorkflowExecution.id == execution.id,
+                        WorkflowExecution.organization_id == ctx.organization_id,
+                    )
+                    .with_for_update()
+                ).scalar_one()
+                locked_step4 = _get_step(db, execution.id, 4)
+                err_cfg = dict(locked_exec.context_payload or {})
+                err_cfg["po_submission_state"] = "uncertain"
+                locked_exec.context_payload = err_cfg
+                locked_step4.status = "uncertain_outcome"
+                locked_step4.error_category = "reconciliation_required" if is_404 else exc.error_category
+                locked_step4.error_message = (
+                    "Provider returned 404 during PO lookup, but authoritative absence is not guaranteed; "
+                    "retry blocked to prevent duplicate PO."
+                    if is_404
+                    else f"External PO lookup failed ({exc.code}); retry blocked."
+                )
+                locked_exec.status = "uncertain_outcome"
+                locked_exec.error_message = locked_step4.error_message
+                from app.modules.telegram.service import notify_tenant_event
+
+                notify_tenant_event(
+                    db,
+                    organization_id=ctx.organization_id,
+                    category="workflow_conflict",
+                    title="Workflow Exception",
+                    message=f"Workflow {locked_exec.id} entered '{locked_exec.status}': {locked_exec.error_message}",
+                )
+                record_audit_event(
+                    db,
+                    organization_id=ctx.organization_id,
+                    actor_user_id=ctx.user_id,
+                    connection_id=proc_conn_id,
+                    workflow_execution_id=locked_exec.id,
+                    correlation_id=locked_exec.correlation_id,
+                    operation="workflow.step.submit_po.reconcile",
+                    result="failure",
+                    error_category=locked_step4.error_category,
+                    message=locked_exec.error_message,
+                )
+                db.commit()
+                return
+        if not reconciled_existing and not allow_retry_create:
+            return
+
+    if ext_po_id is None:
         try:
+            vendor_ext_id = None
+            if pr.vendor_id:
+                vendor_ext_id = db.scalar(
+                    select(ExternalRecordLink.external_record_id)
+                    .join(Vendor, Vendor.id == ExternalRecordLink.canonical_entity_id)
+                    .where(
+                        Vendor.id == pr.vendor_id,
+                        Vendor.organization_id == ctx.organization_id,
+                        Vendor.status == "active",
+                        ExternalRecordLink.organization_id == ctx.organization_id,
+                        ExternalRecordLink.connection_id == proc_conn_id,
+                        ExternalRecordLink.canonical_entity_type == "vendor",
+                    )
+                    .order_by(ExternalRecordLink.last_synced_at.desc(), ExternalRecordLink.id)
+                    .limit(1)
+                )
+            if not vendor_ext_id:
+                if manifest is not None and manifest.is_test_provider:
+                    vendor_ext_id = "VENDOR-DEFAULT"
+                else:
+                    raise RCHError(
+                        status_code=409,
+                        error_category="configuration_error",
+                        code="procurement_vendor_not_linked",
+                        message="Link an active supplier to this procurement provider before submitting a purchase order.",
+                    )
             res = execute_connection_request(
                 db,
                 ctx,
@@ -840,7 +1248,7 @@ def _run_submit_purchase_order_step(
                 ExecuteRequestInput(
                     resource_name=cfg["purchase_order_resource_name"],
                     json_body={
-                        "vendor_ext_id": str(cfg.get("vendor_id") or "VENDOR-DEFAULT"),
+                        "vendor_ext_id": vendor_ext_id,
                         "reference_number": pr.request_number,
                         "sku": pr_lines[0].sku if pr_lines else cfg.get("shortage_sku"),
                         "quantity": float(pr_lines[0].quantity) if pr_lines else cfg.get("shortage_qty", 0),
@@ -853,7 +1261,7 @@ def _run_submit_purchase_order_step(
                             for ln in pr_lines
                         ],
                     },
-                    idempotency_key=step4.idempotency_key,
+                    idempotency_key=po_idem_key,
                 ),
             )
             if isinstance(res.data, dict) and res.data.get("ext_id"):
@@ -869,57 +1277,137 @@ def _run_submit_purchase_order_step(
             is_uncertain = exc.error_category in UNCERTAIN_WRITE_CATEGORIES and (
                 exc.details.get("upstream_status") in (504, 503, None)
             )
-            step4.error_category = exc.error_category
-            step4.error_message = exc.message
+            locked_exec = db.execute(
+                select(WorkflowExecution)
+                .where(
+                    WorkflowExecution.id == execution.id,
+                    WorkflowExecution.organization_id == ctx.organization_id,
+                )
+                .with_for_update()
+            ).scalar_one()
+            locked_step4 = _get_step(db, execution.id, 4)
+            err_cfg = dict(locked_exec.context_payload or {})
+            locked_step4.error_category = exc.error_category
+            locked_step4.error_message = exc.message
             if is_uncertain:
-                step4.status = "uncertain_outcome"
-                execution.status = "uncertain_outcome"
-                execution.error_message = "External PO write outcome is uncertain; reconcile before retrying."
+                err_cfg["po_submission_state"] = "uncertain"
+                locked_step4.status = "uncertain_outcome"
+                locked_exec.status = "uncertain_outcome"
+                locked_exec.error_message = "External PO write outcome is uncertain; reconcile before retrying."
             else:
-                step4.status = "failed"
-                execution.status = "failed"
-                execution.error_message = f"External PO submission failed: {exc.message}"
+                err_cfg["po_submission_state"] = "failed"
+                locked_step4.status = "failed"
+                locked_exec.status = "failed"
+                locked_exec.error_message = f"External PO submission failed: {exc.message}"
+            locked_exec.context_payload = err_cfg
+            from app.modules.telegram.service import notify_tenant_event
+
+            notify_tenant_event(
+                db,
+                organization_id=ctx.organization_id,
+                category="workflow_conflict",
+                title="Workflow Exception",
+                message=f"Workflow {locked_exec.id} entered '{locked_exec.status}': {locked_exec.error_message}",
+            )
             record_audit_event(
                 db,
                 organization_id=ctx.organization_id,
                 actor_user_id=ctx.user_id,
                 connection_id=proc_conn_id,
-                workflow_execution_id=execution.id,
-                correlation_id=execution.correlation_id,
+                workflow_execution_id=locked_exec.id,
+                correlation_id=locked_exec.correlation_id,
                 operation="workflow.step.submit_po",
                 result="failure",
                 error_category=exc.error_category,
-                message=execution.error_message,
+                message=locked_exec.error_message,
             )
             db.commit()
             return
 
-    po_ref = PurchaseOrderReference(
-        organization_id=ctx.organization_id,
-        purchase_request_id=pr.id,
-        vendor_id=pr.vendor_id,
-        po_number=f"PO-{execution.id.hex[:8].upper()}",
-        external_po_id=ext_po_id,
-        status="submitted",
-        total_amount=pr.total_estimated_amount,
-        currency=pr.currency,
-        schema_version=CANONICAL_SCHEMA_VERSION,
-    )
-    db.add(po_ref)
-    db.flush()
-    for ln in pr_lines:
-        db.add(
-            PurchaseOrderLine(
-                organization_id=ctx.organization_id,
-                purchase_order_id=po_ref.id,
-                product_id=ln.product_id,
-                sku=ln.sku,
-                quantity=ln.quantity,
-                unit_price=ln.estimated_unit_cost,
-                line_total=ln.quantity * ln.estimated_unit_cost,
-                schema_version=CANONICAL_SCHEMA_VERSION,
+    # ------------------------------------------------------------------
+    # Stage 3 — Persist PurchaseOrderReference + Lines in global lock order
+    # ------------------------------------------------------------------
+    po_ref = (
+        db.execute(
+            select(PurchaseOrderReference)
+            .where(
+                PurchaseOrderReference.organization_id == ctx.organization_id,
+                PurchaseOrderReference.purchase_request_id == pr.id,
             )
+            .with_for_update()
+        ).scalar_one_or_none()
+    )
+    pr = db.execute(
+        select(PurchaseRequest)
+        .where(
+            PurchaseRequest.id == pr.id,
+            PurchaseRequest.organization_id == ctx.organization_id,
         )
+        .with_for_update()
+    ).scalar_one()
+    pr_lines = list(
+        db.execute(
+            select(PurchaseRequestLine)
+            .where(
+                PurchaseRequestLine.organization_id == ctx.organization_id,
+                PurchaseRequestLine.purchase_request_id == pr.id,
+            )
+            .order_by(PurchaseRequestLine.id.asc())
+            .with_for_update()
+        )
+        .scalars()
+        .all()
+    )
+    order = (
+        db.execute(
+            select(SalesOrder)
+            .where(
+                SalesOrder.id == so_uuid,
+                SalesOrder.organization_id == ctx.organization_id,
+            )
+            .with_for_update()
+        ).scalar_one_or_none()
+        if so_uuid is not None
+        else None
+    )
+    execution = db.execute(
+        select(WorkflowExecution)
+        .where(
+            WorkflowExecution.id == execution.id,
+            WorkflowExecution.organization_id == ctx.organization_id,
+        )
+        .execution_options(populate_existing=True)
+        .with_for_update()
+    ).scalar_one()
+    step4 = _get_step(db, execution.id, 4)
+
+    if po_ref is None:
+        po_ref = PurchaseOrderReference(
+            organization_id=ctx.organization_id,
+            purchase_request_id=pr.id,
+            vendor_id=pr.vendor_id,
+            po_number=f"PO-{execution.id.hex[:8].upper()}",
+            external_po_id=ext_po_id,
+            status="submitted",
+            total_amount=pr.total_estimated_amount,
+            currency=pr.currency,
+            schema_version=CANONICAL_SCHEMA_VERSION,
+        )
+        db.add(po_ref)
+        db.flush()
+        for ln in pr_lines:
+            db.add(
+                PurchaseOrderLine(
+                    organization_id=ctx.organization_id,
+                    purchase_order_id=po_ref.id,
+                    product_id=ln.product_id,
+                    sku=ln.sku,
+                    quantity=ln.quantity,
+                    unit_price=ln.estimated_unit_cost,
+                    line_total=ln.quantity * ln.estimated_unit_cost,
+                    schema_version=CANONICAL_SCHEMA_VERSION,
+                )
+            )
     pr.status = "ordered"
     db.flush()
 
@@ -934,10 +1422,19 @@ def _run_submit_purchase_order_step(
         "external_po_id": ext_po_id,
         "recovered_via_reconciliation": reconciled_existing,
     }
-    execution.status = "completed"
+    po_cfg = dict(execution.context_payload or {})
+    po_cfg["purchase_order_id"] = str(po_ref.id)
+    po_cfg["external_po_id"] = ext_po_id
+    po_cfg["po_submission_state"] = "confirmed"
+    po_cfg["po_creation_idempotency_key"] = po_idem_key
+    execution.context_payload = po_cfg
+    execution.status = "awaiting_receipt"
     execution.checkpoint_step_index = 5
-    execution.completed_at = utcnow()
+    execution.completed_at = None
     execution.error_message = None
+
+    if order is not None and order.status not in ("cancelled", "failed", "inventory_reserved", "partially_procured"):
+        order.status = "awaiting_procurement"
 
     record_audit_event(
         db,
@@ -1117,6 +1614,28 @@ def start_order_to_procurement(
         if conn is None:
             raise NotFoundError("IntegrationConnection", conn_id)
 
+    if payload.approver_user_id is not None:
+        approver = db.scalar(
+            select(User.id).join(Membership, Membership.user_id == User.id).where(
+                User.id == payload.approver_user_id,
+                User.is_active.is_(True),
+                Membership.organization_id == ctx.organization_id,
+                Membership.is_active.is_(True),
+                Membership.role.in_(APPROVER_ROLES),
+            )
+        )
+        if approver is None:
+            raise NotFoundError("Eligible approver", payload.approver_user_id)
+
+    if payload.vendor_id is not None:
+        vendor = db.scalar(select(Vendor).where(
+            Vendor.id == payload.vendor_id,
+            Vendor.organization_id == ctx.organization_id,
+            Vendor.status == "active",
+        ))
+        if vendor is None:
+            raise NotFoundError("Active vendor", payload.vendor_id)
+
     if payload.location_id is not None:
         loc = db.execute(
             select(InventoryLocation).where(
@@ -1178,6 +1697,7 @@ def start_order_to_procurement(
             "procurement_connection_id": str(payload.procurement_connection_id),
             "location_id": str(payload.location_id) if payload.location_id else None,
             "vendor_id": str(payload.vendor_id) if payload.vendor_id else None,
+            "approver_user_id": str(payload.approver_user_id) if payload.approver_user_id else None,
             "reservation_resource_name": payload.reservation_resource_name,
             "reservation_reconcile_resource_name": payload.reservation_reconcile_resource_name,
             "reservation_delete_resource_name": payload.reservation_delete_resource_name,
@@ -1238,20 +1758,106 @@ def start_order_to_procurement(
     return _serialize_execution(db, execution)
 
 
+
 def approve_or_reject_workflow(
     db: Session,
     ctx: TenantContext,
     execution_id: uuid.UUID,
     payload: ApproveWorkflowRequest,
 ) -> WorkflowExecutionResponse:
-    execution = db.execute(
+    # Non-locking read to discover PR / SalesOrder IDs, then lock in global order (PR -> SO -> WF)
+    exec_lookup = db.execute(
         select(WorkflowExecution).where(
             WorkflowExecution.id == execution_id,
             WorkflowExecution.organization_id == ctx.organization_id,
         )
     ).scalar_one_or_none()
-    if execution is None:
+    if exec_lookup is None:
         raise NotFoundError("WorkflowExecution", execution_id)
+
+    lookup_cfg = dict(exec_lookup.context_payload or {})
+    assigned = lookup_cfg.get("approver_user_id")
+    if assigned and assigned != str(ctx.user_id):
+        raise ForbiddenError("Only the assigned approver can approve or reject this procurement proposal.")
+    pr_id_str = lookup_cfg.get("purchase_request_id")
+    so_id_str = lookup_cfg.get("sales_order_id")
+
+    pr = (
+        db.execute(
+            select(PurchaseRequest)
+            .where(
+                PurchaseRequest.id == uuid.UUID(str(pr_id_str)),
+                PurchaseRequest.organization_id == ctx.organization_id,
+            )
+            .with_for_update()
+        ).scalar_one_or_none()
+        if pr_id_str
+        else None
+    )
+    order = (
+        db.execute(
+            select(SalesOrder)
+            .where(
+                SalesOrder.id == uuid.UUID(str(so_id_str)),
+                SalesOrder.organization_id == ctx.organization_id,
+            )
+            .with_for_update()
+        ).scalar_one_or_none()
+        if so_id_str
+        else None
+    )
+    execution = db.execute(
+        select(WorkflowExecution)
+        .where(
+            WorkflowExecution.id == execution_id,
+            WorkflowExecution.organization_id == ctx.organization_id,
+        )
+        .execution_options(populate_existing=True)
+        .with_for_update()
+    ).scalar_one()
+
+    cfg = dict(execution.context_payload or {})
+    step3 = _get_step(db, execution.id, 3)
+
+    # Idempotent repeated identical decision & conflicting decision guards (under lock!)
+    if payload.decision == "reject" and execution.status == "rejected":
+        db.commit()
+        return _serialize_execution(db, execution)
+    if payload.decision == "approve" and execution.status in ("awaiting_receipt", "partially_received", "completed"):
+        db.commit()
+        return _serialize_execution(db, execution)
+    if payload.decision == "approve" and execution.status == "rejected":
+        raise RCHError(
+            status_code=409,
+            error_category="conflict",
+            code="approval_conflict",
+            message="Workflow was already rejected; cannot approve.",
+        )
+    if payload.decision == "reject" and (
+        step3.status == "completed"
+        or execution.status in ("running", "awaiting_receipt", "partially_received", "completed", "uncertain_outcome", "needs_human_intervention")
+    ):
+        raise RCHError(
+            status_code=409,
+            error_category="conflict",
+            code="approval_conflict",
+            message=f"Workflow already progressed past approval ('{execution.status}'); cannot reject.",
+        )
+    if execution.status == "running" and cfg.get("po_submission_state") in ("pending", "in_progress"):
+        if _is_fresh_pending(cfg.get("po_submission_started_at")):
+            db.commit()
+            raise RCHError(
+                status_code=409,
+                error_category="conflict",
+                code="po_submission_in_progress",
+                message="Approval and PO submission are already in progress for this workflow.",
+            )
+        # Stale in-progress submission -> recover via _run_submit_purchase_order_step
+        db.commit()
+        _run_submit_purchase_order_step(db, ctx, execution, reconcile_first=True)
+        db.refresh(execution)
+        return _serialize_execution(db, execution)
+
     if execution.status != "awaiting_approval":
         raise RCHError(
             status_code=400,
@@ -1259,10 +1865,6 @@ def approve_or_reject_workflow(
             code="workflow_not_awaiting_approval",
             message=f"Workflow is in state '{execution.status}', not 'awaiting_approval'.",
         )
-
-    step3 = _get_step(db, execution.id, 3)
-    pr_id = execution.context_payload.get("purchase_request_id")
-    pr = db.get(PurchaseRequest, uuid.UUID(pr_id)) if pr_id else None
 
     if payload.decision == "reject":
         step3.status = "failed"
@@ -1273,6 +1875,8 @@ def approve_or_reject_workflow(
             pr.status = "rejected"
         execution.status = "rejected"
         execution.completed_at = utcnow()
+        if Decimal(str(cfg.get("reserved_qty", 0))) <= 0 and order is not None:
+            order.status = "failed"
         record_audit_event(
             db,
             organization_id=ctx.organization_id,
@@ -1286,7 +1890,8 @@ def approve_or_reject_workflow(
         db.commit()
         return _serialize_execution(db, execution)
 
-    # Approved!
+    # Approved! Persist decision and durable PO submission intent before external HTTP call
+    step4 = _get_step(db, execution.id, 4)
     step3.status = "completed"
     step3.approved_by_user_id = ctx.user_id
     step3.approved_at = utcnow()
@@ -1296,6 +1901,10 @@ def approve_or_reject_workflow(
         pr.status = "approved"
         pr.approved_by_user_id = ctx.user_id
         pr.approved_at = utcnow()
+    cfg["po_submission_state"] = "pending"
+    cfg["po_submission_started_at"] = utcnow().isoformat()
+    cfg["po_creation_idempotency_key"] = step4.idempotency_key
+    execution.context_payload = cfg
     execution.checkpoint_step_index = 4
     execution.status = "running"
 
@@ -1316,18 +1925,50 @@ def approve_or_reject_workflow(
     return _serialize_execution(db, execution)
 
 
+
 def reconcile_uncertain_workflow(
     db: Session, ctx: TenantContext, execution_id: uuid.UUID
 ) -> WorkflowExecutionResponse:
     """Reconcile an uncertain external write BEFORE retrying to prevent duplicate side effects."""
-    execution = db.execute(
+    # Non-locking read to discover PR / SalesOrder IDs, then lock in global order (PR -> SO -> WF)
+    exec_lookup = db.execute(
         select(WorkflowExecution).where(
             WorkflowExecution.id == execution_id,
             WorkflowExecution.organization_id == ctx.organization_id,
         )
     ).scalar_one_or_none()
-    if execution is None:
+    if exec_lookup is None:
         raise NotFoundError("WorkflowExecution", execution_id)
+    l_cfg = dict(exec_lookup.context_payload or {})
+    if l_cfg.get("purchase_request_id"):
+        db.execute(
+            select(PurchaseRequest)
+            .where(
+                PurchaseRequest.id == uuid.UUID(str(l_cfg["purchase_request_id"])),
+                PurchaseRequest.organization_id == ctx.organization_id,
+            )
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        ).scalar_one_or_none()
+    if l_cfg.get("sales_order_id"):
+        db.execute(
+            select(SalesOrder)
+            .where(
+                SalesOrder.id == uuid.UUID(str(l_cfg["sales_order_id"])),
+                SalesOrder.organization_id == ctx.organization_id,
+            )
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        ).scalar_one_or_none()
+    execution = db.execute(
+        select(WorkflowExecution)
+        .where(
+            WorkflowExecution.id == execution_id,
+            WorkflowExecution.organization_id == ctx.organization_id,
+        )
+        .execution_options(populate_existing=True)
+        .with_for_update()
+    ).scalar_one()
 
     cfg = execution.context_payload or {}
     comp_state = cfg.get("compensation_state")
@@ -1345,6 +1986,7 @@ def reconcile_uncertain_workflow(
     )
     if execution.status == "compensated" and comp_state == "completed":
         return _serialize_execution(db, execution)
+
     if has_incomplete_comp and (
         execution.status
         in (
@@ -1356,6 +1998,21 @@ def reconcile_uncertain_workflow(
         )
     ):
         return compensate_workflow(db, ctx, execution_id)
+
+    if execution.status in ("awaiting_receipt", "partially_received", "completed") and not has_incomplete_comp:
+        return _serialize_execution(db, execution)
+
+    if execution.status == "running" and cfg.get("po_submission_state") in ("pending", "in_progress"):
+        if _is_fresh_pending(cfg.get("po_submission_started_at")):
+            raise RCHError(
+                status_code=409,
+                error_category="conflict",
+                code="po_submission_in_progress",
+                message="Purchase order submission is currently in progress for this workflow execution.",
+            )
+        _run_submit_purchase_order_step(db, ctx, execution, reconcile_first=True)
+        db.refresh(execution)
+        return _serialize_execution(db, execution)
 
     if execution.status != "uncertain_outcome":
         raise RCHError(
@@ -1372,15 +2029,18 @@ def reconcile_uncertain_workflow(
         db.refresh(execution)
         return _serialize_execution(db, execution)
 
+
     step4 = _get_step(db, execution.id, 4)
     if step4.status == "uncertain_outcome":
         _run_submit_purchase_order_step(db, ctx, execution, reconcile_first=True)
         db.refresh(execution)
         return _serialize_execution(db, execution)
 
+
     execution.status = "needs_human_intervention"
     db.commit()
     return _serialize_execution(db, execution)
+
 
 
 def _sync_line_plans_from_comps(
@@ -1484,6 +2144,7 @@ def compensate_workflow(
         if execution.status == "compensated" and cfg.get("compensation_state") == "completed":
             db.commit()
             return _serialize_execution(db, execution)
+
 
         line_plans: list[dict[str, Any]] = list(cfg.get("line_reservations") or [])
         plan_by_res_id: dict[str, dict[str, Any]] = {
@@ -1654,6 +2315,7 @@ def compensate_workflow(
                 execution.context_payload = cfg
                 db.commit()
                 return _serialize_execution(db, execution)
+
             raise RCHError(
                 status_code=409,
                 error_category="validation_error",
@@ -2283,6 +2945,15 @@ def compensate_workflow(
                     locked_exec.status = single_exec_status
                     locked_exec.error_message = single_msg
                 locked_exec.context_payload = err_cfg
+                from app.modules.telegram.service import notify_tenant_event
+
+                notify_tenant_event(
+                    db,
+                    organization_id=ctx.organization_id,
+                    category="workflow_conflict",
+                    title="Workflow Exception",
+                    message=f"Workflow {locked_exec.id} entered '{locked_exec.status}': {locked_exec.error_message}",
+                )
                 record_audit_event(
                     db,
                     organization_id=ctx.organization_id,
@@ -2340,12 +3011,14 @@ def compensate_workflow(
             WorkflowExecution.id == execution_id,
             WorkflowExecution.organization_id == ctx.organization_id,
         )
+        .execution_options(populate_existing=True)
         .with_for_update()
     ).scalar_one()
     final_cfg = dict(execution.context_payload or {})
     if execution.status == "compensated" and final_cfg.get("compensation_state") == "completed":
         db.commit()
         return _serialize_execution(db, execution)
+
 
     res_comps = dict(final_cfg.get("reservation_compensations") or res_comps)
     finalize_ids = [
@@ -2542,6 +3215,21 @@ def compensate_workflow(
         execution.completed_at = execution.completed_at or utcnow()
         execution.error_message = None
         final_cfg["compensation_completed_at"] = utcnow().isoformat()
+        comp_so_str = (execution.context_payload or {}).get("sales_order_id")
+        comp_order = (
+            db.execute(
+                select(SalesOrder)
+                .where(
+                    SalesOrder.id == uuid.UUID(str(comp_so_str)),
+                    SalesOrder.organization_id == ctx.organization_id,
+                )
+                .with_for_update()
+            ).scalar_one_or_none()
+            if comp_so_str
+            else None
+        )
+        if comp_order is not None and comp_order.status not in ("fulfilled",):
+            comp_order.status = "cancelled"
     elif wf_status == "uncertain_outcome":
         execution.status = "uncertain_outcome"
         execution.error_message = (
@@ -2559,6 +3247,7 @@ def compensate_workflow(
     execution.context_payload = final_cfg
     db.commit()
     return _serialize_execution(db, execution)
+
 
 
 def list_executions(db: Session, ctx: TenantContext) -> list[WorkflowExecutionResponse]:
@@ -2587,3 +3276,303 @@ def get_execution(
     if row is None:
         raise NotFoundError("WorkflowExecution", execution_id)
     return _serialize_execution(db, row)
+
+
+def reconcile_procurement_lifecycle(
+    db: Session,
+    organization_id: uuid.UUID,
+    purchase_order_id: uuid.UUID,
+    *,
+    connection_id: uuid.UUID | None = None,
+    correlation_id: str | None = None,
+) -> dict[str, Any]:
+    """Reconcile PO, PR, SalesOrder, GoodsReceipt, and WorkflowExecution statuses atomically.
+
+    Idempotent: emits an audit event only when at least one lifecycle status changes.
+    Does not commit; participates in the caller's transaction.
+    """
+    po = db.execute(
+        select(PurchaseOrderReference)
+        .where(
+            PurchaseOrderReference.id == purchase_order_id,
+            PurchaseOrderReference.organization_id == organization_id,
+        )
+        .with_for_update()
+    ).scalar_one_or_none()
+    if po is None:
+        return {}
+
+    po_lines = list(
+        db.execute(
+            select(PurchaseOrderLine)
+            .where(
+                PurchaseOrderLine.organization_id == organization_id,
+                PurchaseOrderLine.purchase_order_id == po.id,
+            )
+            .order_by(PurchaseOrderLine.id.asc())
+            .with_for_update()
+        )
+        .scalars()
+        .all()
+    )
+    pol_ids = [pol.id for pol in po_lines]
+
+    grs = list(
+        db.execute(
+            select(GoodsReceipt)
+            .where(
+                GoodsReceipt.organization_id == organization_id,
+                GoodsReceipt.purchase_order_reference_id == po.id,
+            )
+            .order_by(GoodsReceipt.id.asc())
+            .with_for_update()
+        )
+        .scalars()
+        .all()
+    )
+    grl_rows = (
+        list(
+            db.execute(
+                select(GoodsReceiptLine).where(
+                    GoodsReceiptLine.organization_id == organization_id,
+                    GoodsReceiptLine.purchase_order_line_id.in_(pol_ids),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if pol_ids
+        else []
+    )
+
+    accepted_by_pol: dict[uuid.UUID, Decimal] = {pid: Decimal("0") for pid in pol_ids}
+    unclassified_by_pol: dict[uuid.UUID, bool] = {pid: False for pid in pol_ids}
+    unclassified_by_gr: dict[uuid.UUID, bool] = {gr.id: False for gr in grs}
+
+    for grl in grl_rows:
+        pid = grl.purchase_order_line_id
+        if pid is None:
+            continue
+        acc = grl.accepted_quantity if grl.accepted_quantity is not None else Decimal("0")
+        rej = grl.rejected_quantity if grl.rejected_quantity is not None else Decimal("0")
+        dmg = grl.damaged_quantity if grl.damaged_quantity is not None else Decimal("0")
+        rec = grl.received_quantity if grl.received_quantity is not None else Decimal("0")
+        accepted_by_pol[pid] = accepted_by_pol.get(pid, Decimal("0")) + acc
+        if rec > (acc + rej + dmg):
+            unclassified_by_pol[pid] = True
+            if grl.goods_receipt_id in unclassified_by_gr:
+                unclassified_by_gr[grl.goods_receipt_id] = True
+
+    old_po_status = po.status
+    for gr in grs:
+        if gr.status == "cancelled":
+            continue
+        if unclassified_by_gr.get(gr.id):
+            gr.status = "partially_classified"
+        elif gr.status == "partially_classified":
+            gr.status = "received"
+
+    if po.status != "cancelled":
+        total_accepted = sum(accepted_by_pol.values(), Decimal("0"))
+        all_lines_accepted = bool(po_lines) and all(
+            accepted_by_pol.get(pol.id, Decimal("0")) >= pol.quantity
+            and pol.quantity > 0
+            and not unclassified_by_pol.get(pol.id, False)
+            for pol in po_lines
+        )
+        if all_lines_accepted:
+            po.status = "received"
+        elif total_accepted > 0:
+            po.status = "partially_received"
+        else:
+            po.status = po.status if po.status in ("submitted", "ordered") else "ordered"
+
+    old_pr_status: str | None = None
+    new_pr_status: str | None = None
+    pr: PurchaseRequest | None = None
+    if po.purchase_request_id is not None:
+        pr = db.execute(
+            select(PurchaseRequest)
+            .where(
+                PurchaseRequest.id == po.purchase_request_id,
+                PurchaseRequest.organization_id == organization_id,
+            )
+            .with_for_update()
+        ).scalar_one_or_none()
+        if pr is not None:
+            old_pr_status = pr.status
+            if pr.status not in ("rejected", "cancelled"):
+                if po.status == "received":
+                    pr.status = "fulfilled"
+                elif po.status == "partially_received":
+                    pr.status = "partially_received"
+                elif po.status == "cancelled":
+                    pr.status = "cancelled"
+                elif po.status in ("submitted", "ordered"):
+                    pr.status = "ordered"
+            new_pr_status = pr.status
+
+            pr_lines = list(
+                db.execute(
+                    select(PurchaseRequestLine)
+                    .where(
+                        PurchaseRequestLine.organization_id == organization_id,
+                        PurchaseRequestLine.purchase_request_id == pr.id,
+                    )
+                    .order_by(PurchaseRequestLine.id.asc())
+                    .with_for_update()
+                )
+                .scalars()
+                .all()
+            )
+            pol_by_prod = {pol.product_id: pol for pol in po_lines if pol.product_id is not None}
+            pol_by_sku = {pol.sku.strip().lower(): pol for pol in po_lines if pol.sku}
+            for prl in pr_lines:
+                matched_pol = (
+                    pol_by_prod.get(prl.product_id) if prl.product_id is not None else None
+                ) or pol_by_sku.get(prl.sku.strip().lower())
+                if matched_pol is not None:
+                    acc_for_line = accepted_by_pol.get(matched_pol.id, Decimal("0"))
+                    if (
+                        acc_for_line >= matched_pol.quantity
+                        and matched_pol.quantity > 0
+                        and not unclassified_by_pol.get(matched_pol.id, False)
+                    ):
+                        line_status = "fulfilled"
+                    elif acc_for_line > 0:
+                        line_status = "partially_received"
+                    else:
+                        line_status = "ordered"
+                    ext = dict(prl.extensions or {})
+                    if ext.get("lifecycle_status") != line_status:
+                        ext["lifecycle_status"] = line_status
+                        prl.extensions = ext
+
+    old_order_status: str | None = None
+    new_order_status: str | None = None
+    order: SalesOrder | None = None
+    all_so_reserved = False
+    if pr is not None and pr.sales_order_id is not None:
+        order = db.execute(
+            select(SalesOrder)
+            .where(
+                SalesOrder.id == pr.sales_order_id,
+                SalesOrder.organization_id == organization_id,
+            )
+            .with_for_update()
+        ).scalar_one_or_none()
+        if order is not None:
+            so_lines = list(
+                db.execute(
+                    select(SalesOrderLine)
+                    .where(
+                        SalesOrderLine.organization_id == organization_id,
+                        SalesOrderLine.sales_order_id == order.id,
+                    )
+                    .order_by(SalesOrderLine.id.asc())
+                    .with_for_update()
+                )
+                .scalars()
+                .all()
+            )
+            active_res = list(
+                db.execute(
+                    select(Reservation).where(
+                        Reservation.organization_id == organization_id,
+                        Reservation.sales_order_id == order.id,
+                        Reservation.status.in_(("pending", "confirmed", "uncertain")),
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            reserved_by_sol: dict[uuid.UUID, Decimal] = {}
+            total_so_reserved = Decimal("0")
+            for r in active_res:
+                total_so_reserved += r.quantity
+                if r.sales_order_line_id is not None:
+                    reserved_by_sol[r.sales_order_line_id] = (
+                        reserved_by_sol.get(r.sales_order_line_id, Decimal("0")) + r.quantity
+                    )
+            all_so_reserved = bool(so_lines) and all(
+                reserved_by_sol.get(sol.id, Decimal("0")) >= sol.quantity for sol in so_lines
+            )
+            old_order_status = order.status
+            if order.status not in ("cancelled", "failed"):
+                if all_so_reserved:
+                    # Truthful status: full order demand is reserved/allocated (no shipment/delivery module exists)
+                    order.status = "inventory_reserved"
+                elif po.status == "partially_received" or (po.status == "received" and total_so_reserved > 0):
+                    order.status = "partially_procured"
+                elif po.status in ("submitted", "ordered"):
+                    order.status = "awaiting_procurement"
+            new_order_status = order.status
+
+    old_wf_status: str | None = None
+    new_wf_status: str | None = None
+    wf: WorkflowExecution | None = None
+    if pr is not None and pr.sales_order_id is not None:
+        wf = db.execute(
+            select(WorkflowExecution)
+            .where(
+                WorkflowExecution.organization_id == organization_id,
+                WorkflowExecution.context_payload["sales_order_id"].astext == str(pr.sales_order_id),
+                WorkflowExecution.status.in_(("awaiting_receipt", "partially_received", "completed")),
+            )
+            .order_by(WorkflowExecution.started_at.desc())
+            .with_for_update()
+        ).scalar_one_or_none()
+        if wf is not None:
+            old_wf_status = wf.status
+            comp_state = (wf.context_payload or {}).get("compensation_state")
+            if comp_state not in (
+                "pending",
+                "uncertain",
+                "external_released",
+                "needs_human_intervention",
+                "completed",
+            ):
+                if po.status == "received" and (order is None or all_so_reserved):
+                    wf.status = "completed"
+                    wf.completed_at = wf.completed_at or utcnow()
+                elif po.status == "partially_received" or (po.status == "received" and not all_so_reserved):
+                    wf.status = "partially_received"
+                    wf.completed_at = None
+                elif po.status in ("submitted", "ordered"):
+                    wf.status = "awaiting_receipt"
+                    wf.completed_at = None
+            new_wf_status = wf.status
+
+    changed = (
+        old_po_status != po.status
+        or old_pr_status != new_pr_status
+        or old_order_status != new_order_status
+        or old_wf_status != new_wf_status
+    )
+    if changed:
+        record_audit_event(
+            db,
+            organization_id=organization_id,
+            actor_user_id=None,
+            connection_id=connection_id,
+            workflow_execution_id=wf.id if wf is not None else None,
+            correlation_id=correlation_id or get_correlation_id(),
+            operation="procurement.lifecycle.reconciled",
+            result="success",
+            message=f"Reconciled procurement lifecycle for PO '{po.po_number}' -> '{po.status}'.",
+            details={
+                "purchase_order_id": str(po.id),
+                "po_status": po.status,
+                "pr_status": new_pr_status,
+                "sales_order_status": new_order_status,
+                "workflow_status": new_wf_status,
+            },
+        )
+    return {
+        "purchase_order_id": str(po.id),
+        "po_status": po.status,
+        "pr_status": new_pr_status,
+        "sales_order_status": new_order_status,
+        "workflow_status": new_wf_status,
+        "changed": changed,
+    }

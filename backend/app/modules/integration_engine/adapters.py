@@ -18,14 +18,18 @@ from __future__ import annotations
 
 import base64
 import json
-
-import httpx
 import os
 import pathlib
+import re
+import xml.etree.ElementTree as ET
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
+from urllib.parse import urljoin
+from xml.sax.saxutils import escape as xml_escape
+
+import httpx
 
 from app.core.errors import RCHError
 from app.core.redaction import redact_data, redact_string
@@ -37,7 +41,16 @@ class SystemCategory(StrEnum):
     IMS = "ims"
     VMS = "vms"
     GENERIC_REST = "generic_rest"
+    GENERIC_GRAPHQL = "generic_graphql"
+    GENERIC_SOAP = "generic_soap"
     TEST_HARNESS = "test_harness"
+
+
+GENERIC_SYSTEM_CATEGORIES = (
+    SystemCategory.GENERIC_REST,
+    SystemCategory.GENERIC_GRAPHQL,
+    SystemCategory.GENERIC_SOAP,
+)
 
 
 class AdapterImplementationStage(StrEnum):
@@ -160,8 +173,8 @@ class ProviderAdapter(ABC):
         op_clean = operation.strip().lower()
         res_spec = next((r for r in meta.resources if r.name == resource_name), None)
         if res_spec is None:
-            # Generic REST adapter allows arbitrary user-defined resources
-            if meta.system_category == SystemCategory.GENERIC_REST:
+            # Generic declarative adapters allow arbitrary user-defined resources
+            if meta.system_category in GENERIC_SYSTEM_CATEGORIES:
                 return
             raise RCHError(
                 status_code=400,
@@ -373,7 +386,7 @@ class ProviderAdapter(ABC):
         if requested_probe_path:
             return requested_probe_path
         meta = self.provider_metadata()
-        if meta.health_probe_path and meta.system_category != SystemCategory.GENERIC_REST:
+        if meta.health_probe_path and meta.system_category not in GENERIC_SYSTEM_CATEGORIES:
             return meta.health_probe_path
         if active_definition_resources:
             get_res = next(
@@ -628,6 +641,7 @@ class GenericRestProviderAdapter(ProviderAdapter):
                 "OpenAPI 3.x import, cursor/offset/Link-header pagination, and standard auth schemes."
             ),
             supported_auth_methods=[
+                "none",
                 "api_key",
                 "bearer_token",
                 "basic",
@@ -635,8 +649,17 @@ class GenericRestProviderAdapter(ProviderAdapter):
                 "oauth2_auth_code_pkce",
             ],
             required_config_fields=[],
-            optional_config_fields=[],
+            optional_config_fields=[
+                ConfigFieldRequirement(
+                    "health_check_method", "select", False, "HTTP method for the health check.",
+                    ["GET", "HEAD", "POST"],
+                ),
+                ConfigFieldRequirement(
+                    "health_check_path", "string", False, "Relative path to the provider health check.",
+                ),
+            ],
             required_credential_fields_by_auth={
+                "none": [],
                 "api_key": ["api_key"],
                 "bearer_token": ["bearer_token"],
                 "basic": ["username", "password"],
@@ -696,6 +719,649 @@ class GenericRestProviderAdapter(ProviderAdapter):
         )
 
 
+def _extract_dot_path(data: Any, path: str) -> Any:
+    if not path:
+        return data
+    cur = data
+    for part in path.split("."):
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        else:
+            return None
+    return cur
+
+
+def _safe_parse_xml(xml_text: str) -> ET.Element:
+    """Parse XML strictly rejecting DOCTYPE/ENTITY declarations to prevent XXE."""
+    if re.search(r"<!\s*(DOCTYPE|ENTITY)\b", xml_text, flags=re.IGNORECASE):
+        raise RCHError(
+            status_code=502,
+            error_category="malformed_response",
+            code="unsafe_xml_payload",
+            message="XML payload contains forbidden DOCTYPE or ENTITY declarations.",
+        )
+    try:
+        return ET.fromstring(xml_text)
+    except ET.ParseError as exc:
+        raise RCHError(
+            status_code=502,
+            error_category="malformed_response",
+            code="upstream_invalid_xml",
+            message=f"External provider returned malformed XML: {exc}",
+        ) from exc
+
+
+def _strip_xml_ns(tag: str) -> str:
+    return tag.split("}", 1)[1] if "}" in tag else tag
+
+
+def _xml_element_to_python(elem: ET.Element) -> Any:
+    children = list(elem)
+    if not children:
+        text = (elem.text or "").strip()
+        return text if text != "" else None
+    grouped: dict[str, list[Any]] = {}
+    for child in children:
+        key = _strip_xml_ns(child.tag)
+        grouped.setdefault(key, []).append(_xml_element_to_python(child))
+    result: dict[str, Any] = {}
+    for key, vals in grouped.items():
+        result[key] = vals[0] if len(vals) == 1 else vals
+    return result
+
+
+def _dict_to_xml_fragments(payload: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for k, v in payload.items():
+        safe_tag = re.sub(r"[^A-Za-z0-9_.-]", "_", str(k))
+        if isinstance(v, dict):
+            parts.append(f"<{safe_tag}>{_dict_to_xml_fragments(v)}</{safe_tag}>")
+        elif isinstance(v, list):
+            for item in v:
+                if isinstance(item, dict):
+                    parts.append(f"<{safe_tag}>{_dict_to_xml_fragments(item)}</{safe_tag}>")
+                else:
+                    parts.append(f"<{safe_tag}>{xml_escape(str(item))}</{safe_tag}>")
+        elif v is not None:
+            parts.append(f"<{safe_tag}>{xml_escape(str(v))}</{safe_tag}>")
+    return "".join(parts)
+
+
+class GenericGraphQLProviderAdapter(ProviderAdapter):
+    """Vendor-neutral declarative GraphQL adapter with introspection discovery and query/mutation execution."""
+
+    def provider_metadata(self) -> ProviderAdapterMetadata:
+        return ProviderAdapterMetadata(
+            adapter_key="generic-graphql",
+            provider_name="Generic GraphQL API Provider",
+            product_name="Declarative GraphQL Connector",
+            system_category=SystemCategory.GENERIC_GRAPHQL,
+            supported_versions=["GraphQL June 2018", "GraphQL October 2021"],
+            adapter_version="1.0.0",
+            is_test_provider=False,
+            implementation_stage=AdapterImplementationStage.IMPLEMENTED,
+            description=(
+                "Vendor-neutral GraphQL adapter supporting __schema introspection discovery, "
+                "parameterized queries/mutations, cursor/offset variable pagination, and normalized error handling."
+            ),
+            supported_auth_methods=[
+                "api_key",
+                "bearer_token",
+                "basic",
+                "oauth2_client_credentials",
+                "oauth2_auth_code_pkce",
+            ],
+            required_config_fields=[],
+            optional_config_fields=[
+                ConfigFieldRequirement(
+                    name="graphql_path",
+                    field_type="string",
+                    required=False,
+                    description="Relative GraphQL endpoint path (default '/graphql').",
+                ),
+            ],
+            required_credential_fields_by_auth={
+                "api_key": ["api_key"],
+                "bearer_token": ["bearer_token"],
+                "basic": ["username", "password"],
+                "oauth2_client_credentials": ["client_id", "client_secret", "token_url"],
+                "oauth2_auth_code_pkce": ["client_id", "authorize_url", "token_url", "redirect_uri"],
+            },
+            required_scopes_or_permissions=[],
+            resources=[
+                ProviderResourceSpec(
+                    name="customers",
+                    canonical_entity_type="customer",
+                    endpoint_path="/graphql",
+                    read_operations=["read", "list"],
+                    write_operations=["create", "update"],
+                ),
+                ProviderResourceSpec(
+                    name="products",
+                    canonical_entity_type="product",
+                    endpoint_path="/graphql",
+                    read_operations=["read", "list"],
+                    write_operations=["create", "update"],
+                ),
+                ProviderResourceSpec(
+                    name="inventory",
+                    canonical_entity_type="inventory_balance",
+                    endpoint_path="/graphql",
+                    read_operations=["read", "list"],
+                    write_operations=[],
+                ),
+                ProviderResourceSpec(
+                    name="orders",
+                    canonical_entity_type="sales_order",
+                    endpoint_path="/graphql",
+                    read_operations=["read", "list"],
+                    write_operations=["create", "update"],
+                ),
+            ],
+            pagination_strategies=["cursor", "offset", "none"],
+            default_pagination_rules={
+                "strategy": "cursor",
+                "page_size_param": "limit",
+                "default_page_size": 50,
+                "max_page_size": 200,
+                "cursor_param": "cursor",
+                "cursor_response_path": "next_cursor",
+                "offset_param": "offset",
+                "items_path": "items",
+                "max_pages": 20,
+            },
+            supports_webhooks=True,
+            webhook_signature_header="X-Signature",
+            supports_polling=True,
+            supports_token_refresh=True,
+            supports_remote_revocation=True,
+            health_probe_path="/graphql",
+            known_restrictions=["Production connections require public HTTPS endpoints."],
+        )
+
+    def build_default_definition_payload(self, base_url: str) -> dict[str, Any]:
+        meta = self.provider_metadata()
+        resources = [
+            {
+                "name": f"list_{r.name}",
+                "method": "POST",
+                "path": "/graphql",
+                "protocol": "graphql",
+                "operation_name": r.name,
+                "query_params": ["limit", "cursor", "offset"],
+            }
+            for r in meta.resources
+        ]
+        return {
+            "base_url": base_url,
+            "default_headers": {"Content-Type": "application/json"},
+            "default_query_params": {},
+            "auth_reference": {"adapter_key": meta.adapter_key},
+            "resources": resources,
+            "pagination_rules": dict(meta.default_pagination_rules),
+            "timeout_settings": {"connect_seconds": 5.0, "read_seconds": 15.0, "write_seconds": 15.0},
+            "rate_limit_settings": {"requests_per_minute": 100, "respect_retry_after": True},
+            "error_mappings": {},
+        }
+
+    def execute_graphql_operation(
+        self,
+        *,
+        base_url: str,
+        resource: dict[str, Any],
+        default_headers: dict[str, str],
+        auth_headers: dict[str, str],
+        auth_query_params: dict[str, str] | None,
+        extra_config: dict[str, Any] | None,
+        query_params: dict[str, Any],
+        extra_headers: dict[str, str],
+        json_body: dict[str, Any] | None,
+        pagination_rules: dict[str, Any],
+        timeout_settings: dict[str, Any],
+        max_response_bytes: int,
+        allow_test_provider_host: bool,
+        error_mappings: dict[str, str],
+        paginate: bool = False,
+        max_pages_override: int | None = None,
+    ) -> dict[str, Any]:
+        graphql_path = str(
+            resource.get("path")
+            or (extra_config or {}).get("graphql_path")
+            or "/graphql"
+        )
+        full_url = urljoin(base_url.rstrip("/") + "/", graphql_path.lstrip("/"))
+        validated_url = validate_outbound_url(
+            full_url,
+            allow_test_provider_host=allow_test_provider_host,
+            resolve_dns=True,
+        )
+
+        headers: dict[str, str] = {}
+        headers.update(default_headers)
+        headers.update(resource.get("headers") or {})
+        headers.update(auth_headers)
+        headers.update(extra_headers)
+        headers.setdefault("Content-Type", "application/json")
+
+        op_name = str(resource.get("operation_name") or resource.get("name") or "items")
+        explicit_query = (json_body or {}).get("query") or resource.get("graphql_query")
+        if not explicit_query:
+            explicit_query = f"query ($limit: Int, $cursor: String, $offset: Int) {{ {op_name}(limit: $limit, cursor: $cursor, offset: $offset) {{ items next_cursor }} }}"
+
+        base_variables: dict[str, Any] = {}
+        if isinstance((json_body or {}).get("variables"), dict):
+            base_variables.update((json_body or {})["variables"])
+        elif json_body and "query" not in json_body:
+            base_variables.update(json_body)
+        base_variables.update(query_params)
+
+        timeout = httpx.Timeout(
+            connect=float(timeout_settings.get("connect_seconds", 5.0)),
+            read=float(timeout_settings.get("read_seconds", 15.0)),
+            write=float(timeout_settings.get("write_seconds", 15.0)),
+            pool=5.0,
+        )
+
+        effective_pagination = dict(pagination_rules)
+        if resource.get("pagination_override"):
+            effective_pagination.update(resource["pagination_override"])
+        strategy = str(effective_pagination.get("strategy", "none"))
+        items_path = str(effective_pagination.get("items_path", "items"))
+        cursor_param = str(effective_pagination.get("cursor_param", "cursor"))
+        cursor_response_path = str(effective_pagination.get("cursor_response_path", "next_cursor"))
+        offset_param = str(effective_pagination.get("offset_param", "offset"))
+        page_size_param = str(effective_pagination.get("page_size_param", "limit"))
+        default_page_size = int(effective_pagination.get("default_page_size", 50))
+        max_pages = max_pages_override or int(effective_pagination.get("max_pages", 20))
+
+        def _post_gql(variables: dict[str, Any]) -> tuple[int, Any, dict[str, str]]:
+            payload_bytes = json.dumps({"query": explicit_query, "variables": variables}).encode("utf-8")
+            try:
+                with httpx.Client(timeout=timeout, follow_redirects=False) as client:
+                    resp = client.post(
+                        validated_url,
+                        headers=headers,
+                        params=auth_query_params or {},
+                        content=payload_bytes,
+                    )
+            except httpx.TimeoutException as exc:
+                raise RCHError(
+                    status_code=504,
+                    error_category="timeout",
+                    code="upstream_timeout",
+                    message=f"GraphQL request timed out: {exc}",
+                ) from exc
+            except httpx.HTTPError as exc:
+                raise RCHError(
+                    status_code=502,
+                    error_category="network_error",
+                    code="upstream_network_error",
+                    message=f"Network error contacting GraphQL endpoint: {exc}",
+                ) from exc
+
+            if len(resp.content) > max_response_bytes:
+                raise RCHError(
+                    status_code=502,
+                    error_category="response_too_large",
+                    code="upstream_response_too_large",
+                    message=f"GraphQL response exceeded {max_response_bytes} bytes.",
+                )
+            if resp.status_code >= 400:
+                raise self.normalize_error(
+                    status_code=resp.status_code,
+                    body_text=resp.text[:500],
+                    headers=dict(resp.headers),
+                    error_mappings=error_mappings,
+                )
+            try:
+                body = resp.json()
+            except Exception as exc:
+                raise RCHError(
+                    status_code=502,
+                    error_category="malformed_response",
+                    code="upstream_invalid_json",
+                    message="GraphQL endpoint returned invalid JSON.",
+                ) from exc
+
+            if isinstance(body, dict) and body.get("errors"):
+                errs = body["errors"]
+                first_msg = errs[0].get("message") if isinstance(errs, list) and errs and isinstance(errs[0], dict) else str(errs)
+                raise RCHError(
+                    status_code=502,
+                    error_category="upstream_client_error",
+                    code="upstream_graphql_error",
+                    message=f"GraphQL provider returned error: {first_msg}",
+                    details={"graphql_errors": errs[:5] if isinstance(errs, list) else errs},
+                )
+            return resp.status_code, body, redact_data(dict(resp.headers))
+
+        def _unwrap_gql_op_payload(body: Any) -> Any:
+            data_root = body.get("data") if isinstance(body, dict) else body
+            if isinstance(data_root, dict):
+                if op_name in data_root:
+                    return data_root[op_name]
+                if op_name.startswith("list_") and op_name[5:] in data_root:
+                    return data_root[op_name[5:]]
+                if len(data_root) == 1:
+                    return next(iter(data_root.values()))
+            return data_root
+
+        if not paginate or strategy == "none":
+            status_code, body, resp_headers = _post_gql(base_variables)
+            op_payload = _unwrap_gql_op_payload(body)
+            items = _extract_dot_path(op_payload, items_path) if isinstance(op_payload, dict) else (op_payload if isinstance(op_payload, list) else None)
+            return {
+                "status_code": status_code,
+                "pages_fetched": 1,
+                "items": items if isinstance(items, list) else None,
+                "data": body,
+                "headers_redacted": resp_headers,
+            }
+
+        all_items: list[Any] = []
+        seen_cursors: set[str] = set()
+        variables = dict(base_variables)
+        variables.setdefault(page_size_param, default_page_size)
+        offset = int(variables.get(offset_param, 0)) if strategy == "offset" else 0
+        pages_fetched = 0
+        last_status = 200
+        last_body: Any = None
+        last_headers: dict[str, str] = {}
+
+        while pages_fetched < max_pages:
+            if strategy == "offset":
+                variables[offset_param] = offset
+            last_status, last_body, last_headers = _post_gql(variables)
+            pages_fetched += 1
+            op_payload = _unwrap_gql_op_payload(last_body)
+            page_items = (
+                _extract_dot_path(op_payload, items_path)
+                if isinstance(op_payload, dict)
+                else (op_payload if isinstance(op_payload, list) else [])
+            )
+            if not isinstance(page_items, list):
+                break
+            all_items.extend(page_items)
+            if strategy == "cursor":
+                next_cursor = _extract_dot_path(op_payload, cursor_response_path) if isinstance(op_payload, dict) else None
+                if not next_cursor or str(next_cursor) in seen_cursors:
+                    break
+                seen_cursors.add(str(next_cursor))
+                variables[cursor_param] = str(next_cursor)
+            elif strategy == "offset":
+                page_size = int(variables.get(page_size_param, default_page_size))
+                if len(page_items) < page_size:
+                    break
+                offset += len(page_items)
+            else:
+                break
+
+        return {
+            "status_code": last_status,
+            "pages_fetched": pages_fetched,
+            "items": all_items,
+            "data": last_body,
+            "headers_redacted": last_headers,
+        }
+
+
+class GenericSoapProviderAdapter(ProviderAdapter):
+    """Vendor-neutral declarative SOAP/XML adapter with WSDL discovery, XXE-safe XML parsing, and Fault normalization."""
+
+    def provider_metadata(self) -> ProviderAdapterMetadata:
+        return ProviderAdapterMetadata(
+            adapter_key="generic-soap",
+            provider_name="Generic SOAP / XML API Provider",
+            product_name="Declarative SOAP / WSDL Connector",
+            system_category=SystemCategory.GENERIC_SOAP,
+            supported_versions=["SOAP 1.1", "SOAP 1.2", "WSDL 1.1"],
+            adapter_version="1.0.0",
+            is_test_provider=False,
+            implementation_stage=AdapterImplementationStage.IMPLEMENTED,
+            description=(
+                "Vendor-neutral SOAP/XML adapter supporting WSDL metadata discovery, "
+                "XXE-safe envelope parsing, SOAP Fault normalization, and standard HTTP auth."
+            ),
+            supported_auth_methods=[
+                "basic",
+                "api_key",
+                "bearer_token",
+                "oauth2_client_credentials",
+            ],
+            required_config_fields=[],
+            optional_config_fields=[
+                ConfigFieldRequirement(
+                    name="soap_path",
+                    field_type="string",
+                    required=False,
+                    description="Relative SOAP endpoint path (default '/soap').",
+                ),
+                ConfigFieldRequirement(
+                    name="wsdl_path",
+                    field_type="string",
+                    required=False,
+                    description="Relative WSDL path (default '/soap?wsdl').",
+                ),
+                ConfigFieldRequirement(
+                    name="soap_namespace",
+                    field_type="string",
+                    required=False,
+                    description="Target XML namespace (default 'urn:rch:soap').",
+                ),
+            ],
+            required_credential_fields_by_auth={
+                "basic": ["username", "password"],
+                "api_key": ["api_key"],
+                "bearer_token": ["bearer_token"],
+                "oauth2_client_credentials": ["client_id", "client_secret", "token_url"],
+            },
+            required_scopes_or_permissions=[],
+            resources=[
+                ProviderResourceSpec(
+                    name="customers",
+                    canonical_entity_type="customer",
+                    endpoint_path="/soap",
+                    read_operations=["read", "list"],
+                    write_operations=["create", "update"],
+                ),
+                ProviderResourceSpec(
+                    name="products",
+                    canonical_entity_type="product",
+                    endpoint_path="/soap",
+                    read_operations=["read", "list"],
+                    write_operations=["create", "update"],
+                ),
+                ProviderResourceSpec(
+                    name="inventory",
+                    canonical_entity_type="inventory_balance",
+                    endpoint_path="/soap",
+                    read_operations=["read", "list"],
+                    write_operations=[],
+                ),
+                ProviderResourceSpec(
+                    name="orders",
+                    canonical_entity_type="sales_order",
+                    endpoint_path="/soap",
+                    read_operations=["read", "list"],
+                    write_operations=["create", "update"],
+                ),
+            ],
+            pagination_strategies=["offset", "none"],
+            default_pagination_rules={
+                "strategy": "none",
+                "items_path": "items",
+                "max_pages": 1,
+            },
+            supports_webhooks=False,
+            webhook_signature_header=None,
+            supports_polling=True,
+            supports_token_refresh=True,
+            supports_remote_revocation=False,
+            health_probe_path="/soap?wsdl",
+            known_restrictions=["Production connections require public HTTPS endpoints."],
+        )
+
+    def build_default_definition_payload(self, base_url: str) -> dict[str, Any]:
+        meta = self.provider_metadata()
+        resources = [
+            {
+                "name": f"list_{r.name}",
+                "method": "POST",
+                "path": "/soap",
+                "protocol": "soap",
+                "soap_action": f"List{r.name.capitalize()}",
+            }
+            for r in meta.resources
+        ]
+        return {
+            "base_url": base_url,
+            "default_headers": {"Content-Type": "text/xml; charset=utf-8"},
+            "default_query_params": {},
+            "auth_reference": {"adapter_key": meta.adapter_key},
+            "resources": resources,
+            "pagination_rules": dict(meta.default_pagination_rules),
+            "timeout_settings": {"connect_seconds": 5.0, "read_seconds": 15.0, "write_seconds": 15.0},
+            "rate_limit_settings": {"requests_per_minute": 60, "respect_retry_after": True},
+            "error_mappings": {},
+        }
+
+    def execute_soap_operation(
+        self,
+        *,
+        base_url: str,
+        resource: dict[str, Any],
+        default_headers: dict[str, str],
+        auth_headers: dict[str, str],
+        auth_query_params: dict[str, str] | None,
+        extra_config: dict[str, Any] | None,
+        query_params: dict[str, Any],
+        extra_headers: dict[str, str],
+        json_body: dict[str, Any] | None,
+        timeout_settings: dict[str, Any],
+        max_response_bytes: int,
+        allow_test_provider_host: bool,
+        error_mappings: dict[str, str],
+    ) -> dict[str, Any]:
+        soap_path = str(resource.get("path") or (extra_config or {}).get("soap_path") or "/soap")
+        full_url = urljoin(base_url.rstrip("/") + "/", soap_path.lstrip("/"))
+        validated_url = validate_outbound_url(
+            full_url,
+            allow_test_provider_host=allow_test_provider_host,
+            resolve_dns=True,
+        )
+
+        namespace = str((extra_config or {}).get("soap_namespace") or "urn:rch:soap")
+        soap_action = str(resource.get("soap_action") or resource.get("name") or "Execute")
+        safe_op_tag = re.sub(r"[^A-Za-z0-9_.-]", "_", soap_action)
+        body_payload = dict(query_params)
+        if json_body:
+            body_payload.update(json_body)
+
+        envelope = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" '
+            f'xmlns:ns="{xml_escape(namespace)}">'
+            "<soapenv:Header/>"
+            "<soapenv:Body>"
+            f"<ns:{safe_op_tag}>{_dict_to_xml_fragments(body_payload)}</ns:{safe_op_tag}>"
+            "</soapenv:Body>"
+            "</soapenv:Envelope>"
+        )
+
+        headers: dict[str, str] = {}
+        headers.update(default_headers)
+        headers.update(resource.get("headers") or {})
+        headers.update(auth_headers)
+        headers.update(extra_headers)
+        headers.setdefault("Content-Type", "text/xml; charset=utf-8")
+        headers.setdefault("SOAPAction", f'"{soap_action}"')
+
+        timeout = httpx.Timeout(
+            connect=float(timeout_settings.get("connect_seconds", 5.0)),
+            read=float(timeout_settings.get("read_seconds", 15.0)),
+            write=float(timeout_settings.get("write_seconds", 15.0)),
+            pool=5.0,
+        )
+
+        try:
+            with httpx.Client(timeout=timeout, follow_redirects=False) as client:
+                resp = client.post(
+                    validated_url,
+                    headers=headers,
+                    params=auth_query_params or {},
+                    content=envelope.encode("utf-8"),
+                )
+        except httpx.TimeoutException as exc:
+            raise RCHError(
+                status_code=504,
+                error_category="timeout",
+                code="upstream_timeout",
+                message=f"SOAP request timed out: {exc}",
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise RCHError(
+                status_code=502,
+                error_category="network_error",
+                code="upstream_network_error",
+                message=f"Network error contacting SOAP endpoint: {exc}",
+            ) from exc
+
+        if len(resp.content) > max_response_bytes:
+            raise RCHError(
+                status_code=502,
+                error_category="response_too_large",
+                code="upstream_response_too_large",
+                message=f"SOAP response exceeded {max_response_bytes} bytes.",
+            )
+        if resp.status_code >= 400 and "<Fault" not in resp.text and ":Fault" not in resp.text:
+            raise self.normalize_error(
+                status_code=resp.status_code,
+                body_text=resp.text[:500],
+                headers=dict(resp.headers),
+                error_mappings=error_mappings,
+            )
+
+        root = _safe_parse_xml(resp.text)
+        body_elem = next((el for el in root.iter() if _strip_xml_ns(el.tag) == "Body"), root)
+        fault_elem = next((el for el in body_elem.iter() if _strip_xml_ns(el.tag) == "Fault"), None)
+        if fault_elem is not None:
+            fault_dict = _xml_element_to_python(fault_elem)
+            fault_msg = (
+                fault_dict.get("faultstring")
+                or fault_dict.get("Reason")
+                or str(fault_dict)
+            ) if isinstance(fault_dict, dict) else str(fault_dict)
+            raise RCHError(
+                status_code=502,
+                error_category="upstream_client_error",
+                code="upstream_soap_fault",
+                message=f"SOAP provider returned Fault: {fault_msg}",
+                details={"soap_fault": fault_dict},
+            )
+
+        parsed_body = _xml_element_to_python(body_elem)
+        items: list[Any] | None = None
+        if isinstance(parsed_body, dict):
+            # Unwrap single response wrapper element if present
+            first_val = next(iter(parsed_body.values()), None) if len(parsed_body) == 1 else parsed_body
+            if isinstance(first_val, dict):
+                candidate = first_val.get("items") or first_val.get("item") or first_val.get("record")
+                if isinstance(candidate, list):
+                    items = candidate
+                elif isinstance(candidate, dict):
+                    items = [candidate]
+            elif isinstance(first_val, list):
+                items = first_val
+
+        return {
+            "status_code": resp.status_code,
+            "pages_fetched": 1,
+            "items": items,
+            "data": parsed_body,
+            "headers_redacted": redact_data(dict(resp.headers)),
+        }
+
+
 # ============================================================================
 # 2. Local Test Provider Adapter (Implemented Non-Production Test Harness)
 # ============================================================================
@@ -742,6 +1408,22 @@ class LocalTestProviderAdapter(ProviderAdapter):
                     write_operations=["create"],
                 ),
                 ProviderResourceSpec(
+                    name="order_lines",
+                    canonical_entity_type="sales_order_line",
+                    endpoint_path="/api/order-lines",
+                    read_operations=["read", "list"],
+                    write_operations=[],
+                    notes="Order detail lines are synchronized separately from CRM order headers.",
+                ),
+                ProviderResourceSpec(
+                    name="vendors",
+                    canonical_entity_type="vendor",
+                    endpoint_path="/api/vendors",
+                    read_operations=["read", "list"],
+                    write_operations=[],
+                    notes="Supplier records are read-only in the local test VMS surface.",
+                ),
+                ProviderResourceSpec(
                     name="products",
                     canonical_entity_type="product",
                     endpoint_path="/api/products",
@@ -779,6 +1461,21 @@ class LocalTestProviderAdapter(ProviderAdapter):
                     read_operations=["read", "list"],
                     write_operations=["create"],
                 ),
+                ProviderResourceSpec(
+                    name="goods_receipts",
+                    canonical_entity_type="goods_receipt",
+                    endpoint_path="/api/goods-receipts",
+                    read_operations=["read", "list"],
+                    write_operations=["create"],
+                ),
+                ProviderResourceSpec(
+                    name="goods_receipt_lines",
+                    canonical_entity_type="goods_receipt_line",
+                    endpoint_path="/api/goods-receipt-lines",
+                    read_operations=["read", "list"],
+                    write_operations=[],
+                    notes="Receipt line details are synchronized separately to support auditable inventory accounting.",
+                ),
             ],
             pagination_strategies=["cursor", "offset"],
             default_pagination_rules={
@@ -803,6 +1500,20 @@ class LocalTestProviderAdapter(ProviderAdapter):
                 "Inventory balances are read-only; reservations must target /api/reservations",
             ],
         )
+
+    def build_default_definition_payload(self, base_url: str) -> dict[str, Any]:
+        payload = super().build_default_definition_payload(base_url)
+        payload["resources"].extend(
+            [
+                {"name": "create_reservation", "method": "POST", "path": "/api/reservations"},
+                {"name": "get_reservation", "method": "GET", "path": "/api/reservations/{ext_id}"},
+                {"name": "compensate_reservation", "method": "DELETE", "path": "/api/reservations/{ext_id}"},
+                {"name": "create_purchase_order", "method": "POST", "path": "/api/purchase-orders"},
+                {"name": "get_purchase_order", "method": "GET", "path": "/api/purchase-orders/{ext_id}"},
+                {"name": "create_goods_receipt", "method": "POST", "path": "/api/goods-receipts"},
+            ]
+        )
+        return payload
 
 
 # ============================================================================
@@ -2175,6 +2886,8 @@ def register_provider_adapter(adapter: ProviderAdapter) -> None:
 def _init_default_adapters() -> None:
     for adapter in (
         GenericRestProviderAdapter(),
+        GenericGraphQLProviderAdapter(),
+        GenericSoapProviderAdapter(),
         LocalTestProviderAdapter(),
         HubSpotCrmAdapter(),
         OdooImsAdapter(),

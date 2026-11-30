@@ -21,6 +21,7 @@ from app.modules.capability_discovery.schemas import (
     RunDiscoveryRequest,
 )
 from app.modules.connector_registry.models import ConnectorManifest
+from app.modules.integration_engine.adapters import _safe_parse_xml, _strip_xml_ns
 from app.modules.integration_engine.models import IntegrationConnection
 from app.modules.integration_engine.ssrf import validate_outbound_url
 
@@ -598,6 +599,285 @@ def _run_odoo_discovery(
     )
 
 
+def _unwrap_gql_type_name(type_obj: dict[str, Any] | None) -> tuple[str, bool]:
+    """Unwrap GraphQL NON_NULL / LIST wrappers to (type_name, is_list)."""
+    cur = type_obj
+    is_list = False
+    while isinstance(cur, dict):
+        if cur.get("kind") == "LIST":
+            is_list = True
+        if cur.get("name"):
+            return str(cur["name"]), is_list
+        cur = cur.get("ofType")
+    return "String", is_list
+
+
+def _run_graphql_discovery(
+    db: Session,
+    ctx: TenantContext,
+    conn: IntegrationConnection,
+    manifest: ConnectorManifest,
+    auth_headers: dict[str, str],
+    auth_query: dict[str, str],
+    payload: RunDiscoveryRequest,
+) -> DiscoveryRunResult:
+    graphql_path = str((conn.extra_config or {}).get("graphql_path") or "/graphql")
+    target_url = urljoin(conn.base_url.rstrip("/") + "/", graphql_path.lstrip("/"))
+    validated_url = validate_outbound_url(
+        target_url,
+        allow_test_provider_host=conn.is_test_provider,
+        resolve_dns=True,
+    )
+    introspection_query = (
+        "{ __schema { queryType { name fields { name type { name kind ofType { name kind ofType { name kind } } } } } "
+        "types { name kind fields { name type { name kind ofType { name kind ofType { name kind } } } } } } }"
+    )
+    headers = dict(auth_headers)
+    headers.setdefault("Content-Type", "application/json")
+    try:
+        with httpx.Client(timeout=httpx.Timeout(float(conn.timeout_seconds)), follow_redirects=False) as client:
+            resp = client.post(
+                validated_url,
+                headers=headers,
+                params=auth_query,
+                json={"query": introspection_query},
+            )
+    except httpx.HTTPError as exc:
+        raise RCHError(
+            status_code=502,
+            error_category="network_error",
+            code="discovery_network_error",
+            message=f"Network error during GraphQL introspection: {exc}",
+        ) from exc
+
+    if resp.status_code in (401, 403):
+        raise RCHError(
+            status_code=502,
+            error_category="authentication_error",
+            code=f"discovery_http_{resp.status_code}",
+            message=f"External GraphQL provider rejected credentials (HTTP {resp.status_code}).",
+        )
+
+    persisted: list[DiscoveredCapability] = []
+    metadata_supported = False
+    if resp.status_code == 200:
+        body = resp.json()
+        schema = (body.get("data") or {}).get("__schema") if isinstance(body, dict) else None
+        if isinstance(schema, dict):
+            types_by_name = {
+                str(t["name"]): t
+                for t in (schema.get("types") or [])
+                if isinstance(t, dict) and t.get("name")
+            }
+            query_fields = ((schema.get("queryType") or {}).get("fields") or [])
+            if isinstance(query_fields, list) and query_fields:
+                metadata_supported = True
+                for qf in query_fields:
+                    if not isinstance(qf, dict) or not qf.get("name"):
+                        continue
+                    res_name = str(qf["name"])
+                    ret_type_name, _ = _unwrap_gql_type_name(qf.get("type"))
+                    type_def = types_by_name.get(ret_type_name) or {}
+                    discovered_fields: list[dict[str, Any]] = []
+                    relationships: list[dict[str, Any]] = []
+                    for tf in (type_def.get("fields") or []):
+                        if not isinstance(tf, dict) or not tf.get("name"):
+                            continue
+                        f_type_name, f_is_list = _unwrap_gql_type_name(tf.get("type"))
+                        f_type_def = types_by_name.get(f_type_name) or {}
+                        if f_type_def.get("kind") == "OBJECT" and f_type_name not in ("PageInfo",):
+                            relationships.append({"field": str(tf["name"]), "target": f_type_name, "many": f_is_list})
+                        else:
+                            discovered_fields.append({"name": str(tf["name"]), "type": f_type_name, "required": False})
+                    persisted.append(
+                        _upsert_capability(
+                            db,
+                            organization_id=ctx.organization_id,
+                            connection_id=conn.id,
+                            manifest=manifest,
+                            resource_name=res_name,
+                            discovery_source="api_metadata",
+                            metadata_available=True,
+                            endpoint_path=graphql_path,
+                            fields=discovered_fields,
+                            relationships=relationships,
+                            raw_operations=["read", "list"],
+                        )
+                    )
+
+    if not metadata_supported:
+        for exp in payload.explicit_fallback_resources:
+            persisted.append(
+                _upsert_capability(
+                    db,
+                    organization_id=ctx.organization_id,
+                    connection_id=conn.id,
+                    manifest=manifest,
+                    resource_name=exp.resource_name,
+                    discovery_source="explicit_config",
+                    metadata_available=False,
+                    endpoint_path=exp.endpoint_path or graphql_path,
+                    fields=[f.model_dump(mode="json") for f in exp.fields],
+                    relationships=[r.model_dump(mode="json") for r in exp.relationships],
+                    raw_operations=exp.supported_operations,
+                )
+            )
+
+    source = "api_metadata" if metadata_supported else "explicit_config"
+    msg = (
+        f"Discovered {len(persisted)} GraphQL resources via __schema introspection."
+        if metadata_supported
+        else f"GraphQL introspection unavailable (HTTP {resp.status_code}); recorded {len(persisted)} explicit resources."
+    )
+    record_audit_event(
+        db,
+        organization_id=ctx.organization_id,
+        actor_user_id=ctx.user_id,
+        connection_id=conn.id,
+        operation="capability_discovery.run",
+        result="success",
+        message=msg,
+        details={"metadata_supported": metadata_supported, "discovery_source": source, "resources_count": len(persisted)},
+    )
+    db.commit()
+    return DiscoveryRunResult(
+        connection_id=conn.id,
+        metadata_supported=metadata_supported,
+        discovery_source=source,
+        message=msg,
+        capabilities=[_to_response(c) for c in persisted],
+    )
+
+
+def _run_soap_discovery(
+    db: Session,
+    ctx: TenantContext,
+    conn: IntegrationConnection,
+    manifest: ConnectorManifest,
+    auth_headers: dict[str, str],
+    auth_query: dict[str, str],
+    payload: RunDiscoveryRequest,
+) -> DiscoveryRunResult:
+    wsdl_path = str((conn.extra_config or {}).get("wsdl_path") or "/soap?wsdl")
+    soap_path = str((conn.extra_config or {}).get("soap_path") or "/soap")
+    target_url = urljoin(conn.base_url.rstrip("/") + "/", wsdl_path.lstrip("/"))
+    validated_url = validate_outbound_url(
+        target_url,
+        allow_test_provider_host=conn.is_test_provider,
+        resolve_dns=True,
+    )
+    try:
+        with httpx.Client(timeout=httpx.Timeout(float(conn.timeout_seconds)), follow_redirects=False) as client:
+            resp = client.get(validated_url, headers=auth_headers, params=auth_query)
+    except httpx.HTTPError as exc:
+        raise RCHError(
+            status_code=502,
+            error_category="network_error",
+            code="discovery_network_error",
+            message=f"Network error during WSDL discovery: {exc}",
+        ) from exc
+
+    if resp.status_code in (401, 403):
+        raise RCHError(
+            status_code=502,
+            error_category="authentication_error",
+            code=f"discovery_http_{resp.status_code}",
+            message=f"External SOAP provider rejected credentials (HTTP {resp.status_code}).",
+        )
+
+    persisted: list[DiscoveredCapability] = []
+    metadata_supported = False
+    if resp.status_code == 200 and resp.text.strip():
+        root = _safe_parse_xml(resp.text)
+        # Collect XSD complexType fields if present
+        complex_fields: dict[str, list[dict[str, Any]]] = {}
+        for ct in root.iter():
+            if _strip_xml_ns(ct.tag) == "complexType" and ct.attrib.get("name"):
+                ct_name = ct.attrib["name"]
+                fields_list: list[dict[str, Any]] = []
+                for el in ct.iter():
+                    if _strip_xml_ns(el.tag) == "element" and el.attrib.get("name"):
+                        fields_list.append(
+                            {
+                                "name": el.attrib["name"],
+                                "type": el.attrib.get("type", "string").split(":")[-1],
+                                "required": el.attrib.get("minOccurs", "1") != "0",
+                            }
+                        )
+                complex_fields[ct_name] = fields_list
+
+        op_names: list[str] = []
+        for port_type in root.iter():
+            if _strip_xml_ns(port_type.tag) == "portType":
+                for op in port_type:
+                    if _strip_xml_ns(op.tag) == "operation" and op.attrib.get("name"):
+                        op_names.append(op.attrib["name"])
+
+        if op_names:
+            metadata_supported = True
+            for op_name in dict.fromkeys(op_names):
+                fields = complex_fields.get(f"{op_name}Response") or complex_fields.get(op_name) or []
+                raw_ops = ["create"] if op_name.lower().startswith(("create", "add", "update")) else ["read", "list"]
+                persisted.append(
+                    _upsert_capability(
+                        db,
+                        organization_id=ctx.organization_id,
+                        connection_id=conn.id,
+                        manifest=manifest,
+                        resource_name=op_name,
+                        discovery_source="api_metadata",
+                        metadata_available=True,
+                        endpoint_path=soap_path,
+                        fields=fields,
+                        relationships=[],
+                        raw_operations=raw_ops,
+                    )
+                )
+
+    if not metadata_supported:
+        for exp in payload.explicit_fallback_resources:
+            persisted.append(
+                _upsert_capability(
+                    db,
+                    organization_id=ctx.organization_id,
+                    connection_id=conn.id,
+                    manifest=manifest,
+                    resource_name=exp.resource_name,
+                    discovery_source="explicit_config",
+                    metadata_available=False,
+                    endpoint_path=exp.endpoint_path or soap_path,
+                    fields=[f.model_dump(mode="json") for f in exp.fields],
+                    relationships=[r.model_dump(mode="json") for r in exp.relationships],
+                    raw_operations=exp.supported_operations,
+                )
+            )
+
+    source = "api_metadata" if metadata_supported else "explicit_config"
+    msg = (
+        f"Discovered {len(persisted)} SOAP operations via WSDL."
+        if metadata_supported
+        else f"WSDL unavailable (HTTP {resp.status_code}); recorded {len(persisted)} explicit resources."
+    )
+    record_audit_event(
+        db,
+        organization_id=ctx.organization_id,
+        actor_user_id=ctx.user_id,
+        connection_id=conn.id,
+        operation="capability_discovery.run",
+        result="success",
+        message=msg,
+        details={"metadata_supported": metadata_supported, "discovery_source": source, "resources_count": len(persisted)},
+    )
+    db.commit()
+    return DiscoveryRunResult(
+        connection_id=conn.id,
+        metadata_supported=metadata_supported,
+        discovery_source=source,
+        message=msg,
+        capabilities=[_to_response(c) for c in persisted],
+    )
+
+
 def run_discovery(
     db: Session,
     ctx: TenantContext,
@@ -622,6 +902,10 @@ def run_discovery(
         return _run_erpnext_discovery(db, ctx, conn, manifest, auth_headers, auth_query)
     if manifest.connector_key == "odoo-ims":
         return _run_odoo_discovery(db, ctx, conn, manifest, auth_headers, auth_query)
+    if manifest.connector_key == "generic-graphql":
+        return _run_graphql_discovery(db, ctx, conn, manifest, auth_headers, auth_query, payload)
+    if manifest.connector_key == "generic-soap":
+        return _run_soap_discovery(db, ctx, conn, manifest, auth_headers, auth_query, payload)
     target_url = urljoin(conn.base_url.rstrip("/") + "/", payload.metadata_path.lstrip("/"))
     validated_url = validate_outbound_url(
         target_url,

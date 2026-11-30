@@ -36,8 +36,11 @@ from app.modules.canonical_model.models import (
     Product,
     PurchaseOrderLine,
     PurchaseOrderReference,
+    PurchaseRequest,
+    Reservation,
     SalesOrder,
     SalesOrderLine,
+    StockMovement,
     Vendor,
 )
 from app.modules.connector_registry.models import ConnectorManifest
@@ -442,6 +445,16 @@ def _upsert_canonical_from_mapped(
         "ingested_at": utcnow().isoformat(),
     }
 
+    from app.modules.governance.history_service import is_tombstoned
+
+    if is_tombstoned(
+        db,
+        organization_id=org_id,
+        canonical_entity_type=entity_type,
+        external_record_id=event.external_record_id,
+    ):
+        return _UpsertResult(entity_id=None)
+
     link = db.execute(
         select(ExternalRecordLink).where(
             ExternalRecordLink.organization_id == org_id,
@@ -720,6 +733,26 @@ def _upsert_canonical_from_mapped(
                 obj.provenance = provenance
         entity_id = obj.id
 
+        # A CRM order line may arrive before its IMS product record. When the product is
+        # later synchronized, resolve any matching tenant-local orphan lines by their
+        # canonical SKU so procurement and receipt accounting retain the product FK.
+        if obj.sku:
+            unresolved_lines = db.execute(
+                select(SalesOrderLine).where(
+                    SalesOrderLine.organization_id == org_id,
+                    SalesOrderLine.product_id.is_(None),
+                    func.upper(func.trim(SalesOrderLine.sku)) == func.upper(func.trim(obj.sku)),
+                )
+            ).scalars().all()
+            for unresolved_line in unresolved_lines:
+                unresolved_line.product_id = obj.id
+                if unresolved_line.unknown_fields and "unresolved_product_sku" in unresolved_line.unknown_fields:
+                    unresolved_line.unknown_fields = {
+                        key: value
+                        for key, value in unresolved_line.unknown_fields.items()
+                        if key != "unresolved_product_sku"
+                    }
+
     elif entity_type == "inventory_balance":
         prod_ext = canonical_data.get("product_ext_id")
         raw_sku = canonical_data.get("sku")
@@ -923,6 +956,46 @@ def _upsert_canonical_from_mapped(
 
     elif entity_type == "sales_order":
         order_num = str(canonical_data.get("order_number") or event.external_record_id)
+        customer_id: uuid.UUID | None = None
+        customer_ext_id = canonical_data.get("customer_ext_id")
+        if customer_ext_id:
+            customer_link = db.execute(
+                select(ExternalRecordLink).where(
+                    ExternalRecordLink.organization_id == org_id,
+                    ExternalRecordLink.connection_id == event.connection_id,
+                    ExternalRecordLink.canonical_entity_type == "customer",
+                    ExternalRecordLink.external_record_id == str(customer_ext_id),
+                )
+            ).scalar_one_or_none()
+            if customer_link is None:
+                raise RCHError(
+                    status_code=422,
+                    error_category="validation_error",
+                    code="unresolved_sales_order_customer",
+                    message=(
+                        f"SalesOrder '{order_num}' references customer '{customer_ext_id}', "
+                        "but that customer has not been synchronized for this connection."
+                    ),
+                    details={"order_number": order_num, "customer_ext_id": str(customer_ext_id)},
+                )
+            customer = db.execute(
+                select(Customer).where(
+                    Customer.id == customer_link.canonical_entity_id,
+                    Customer.organization_id == org_id,
+                )
+            ).scalar_one_or_none()
+            if customer is None:
+                raise RCHError(
+                    status_code=422,
+                    error_category="validation_error",
+                    code="unresolved_sales_order_customer",
+                    message=(
+                        f"SalesOrder '{order_num}' references a customer link whose canonical "
+                        "record no longer exists."
+                    ),
+                )
+            customer_id = customer.id
+
         order = db.execute(
             select(SalesOrder).where(
                 SalesOrder.organization_id == org_id, SalesOrder.order_number == order_num
@@ -931,6 +1004,7 @@ def _upsert_canonical_from_mapped(
         if order is None:
             order = SalesOrder(
                 organization_id=org_id,
+                customer_id=customer_id,
                 order_number=order_num,
                 status=str(canonical_data.get("status") or "confirmed"),
                 total_amount=_decimal_or_default(canonical_data.get("total_amount"), Decimal("0")),
@@ -943,6 +1017,18 @@ def _upsert_canonical_from_mapped(
             db.add(order)
             db.flush()
         else:
+            if customer_id is not None and order.customer_id not in (None, customer_id):
+                raise RCHError(
+                    status_code=409,
+                    error_category="conflict",
+                    code="sales_order_customer_conflict",
+                    message=(
+                        f"SalesOrder '{order_num}' already belongs to a different canonical customer; "
+                        "manual identity review is required."
+                    ),
+                )
+            if order.customer_id is None and customer_id is not None:
+                order.customer_id = customer_id
             applied = _apply_owned_fields(
                 db,
                 org_id=org_id,
@@ -1426,8 +1512,6 @@ def _upsert_canonical_from_mapped(
             ).scalar_one_or_none()
             if po_link is not None:
                 po_ref_id = po_link.canonical_entity_id
-            else:
-                unresolved_gr["unresolved_purchase_order_ext_id"] = str(po_ext)
         if po_ref_id is None and po_num:
             po_row = db.execute(
                 select(PurchaseOrderReference).where(
@@ -1437,8 +1521,14 @@ def _upsert_canonical_from_mapped(
             ).scalar_one_or_none()
             if po_row is not None:
                 po_ref_id = po_row.id
-            else:
-                unresolved_gr["unresolved_po_number"] = str(po_num)
+
+        if po_ref_id is None:
+            raise RCHError(
+                status_code=422,
+                error_category="validation_error",
+                code="unresolved_purchase_order",
+                message="Cannot materialize goods_receipt: parent PurchaseOrderReference could not be resolved.",
+            )
 
         loc_id: uuid.UUID | None = None
         loc_code = canonical_data.get("location_code")
@@ -1452,14 +1542,31 @@ def _upsert_canonical_from_mapped(
             if loc_row is not None:
                 loc_id = loc_row.id
             else:
-                unresolved_gr["unresolved_location_code"] = str(loc_code)
+                raise RCHError(
+                    status_code=422,
+                    error_category="validation_error",
+                    code="unresolved_inventory_location",
+                    message=f"Cannot materialize goods_receipt: inventory location '{loc_code}' could not be resolved.",
+                )
+
+        # Global Lock Order (4H.3.1): Lock PurchaseOrderReference BEFORE GoodsReceipt
+        db.execute(
+            select(PurchaseOrderReference)
+            .where(
+                PurchaseOrderReference.id == po_ref_id,
+                PurchaseOrderReference.organization_id == org_id,
+            )
+            .with_for_update()
+        ).scalar_one_or_none()
 
         rec_dt = _parse_iso_dt(canonical_data.get("received_at")) or utcnow()
         gr = db.execute(
-            select(GoodsReceipt).where(
+            select(GoodsReceipt)
+            .where(
                 GoodsReceipt.organization_id == org_id,
                 GoodsReceipt.receipt_number == rec_num,
             )
+            .with_for_update()
         ).scalar_one_or_none()
         if gr is None:
             gr = GoodsReceipt(
@@ -1504,7 +1611,9 @@ def _upsert_canonical_from_mapped(
         entity_id = gr.id
 
     elif entity_type == "goods_receipt_line":
-        gr_id: uuid.UUID | None = None
+        # Phase 4H.3.1 Global Lock Order:
+        # 1) Non-locking lookup of parent GoodsReceipt ID & PurchaseOrderReference ID
+        gr_lookup: GoodsReceipt | None = None
         gr_ext = canonical_data.get("goods_receipt_ext_id")
         rec_num = canonical_data.get("receipt_number")
         if gr_ext:
@@ -1517,27 +1626,84 @@ def _upsert_canonical_from_mapped(
                 )
             ).scalar_one_or_none()
             if gr_link is not None:
-                gr_id = gr_link.canonical_entity_id
-        if gr_id is None and rec_num:
-            gr_row = db.execute(
+                gr_lookup = db.execute(
+                    select(GoodsReceipt).where(
+                        GoodsReceipt.id == gr_link.canonical_entity_id,
+                        GoodsReceipt.organization_id == org_id,
+                    )
+                ).scalar_one_or_none()
+        if gr_lookup is None and rec_num:
+            gr_lookup = db.execute(
                 select(GoodsReceipt).where(
                     GoodsReceipt.organization_id == org_id,
                     GoodsReceipt.receipt_number == str(rec_num),
                 )
             ).scalar_one_or_none()
-            if gr_row is not None:
-                gr_id = gr_row.id
-        if gr_id is None:
+        if gr_lookup is None:
             raise RCHError(
                 status_code=422,
                 error_category="validation_error",
                 code="unresolved_parent_goods_receipt",
                 message="Cannot materialize goods_receipt_line: parent GoodsReceipt could not be resolved.",
             )
+        if gr_lookup.purchase_order_reference_id is None:
+            raise RCHError(
+                status_code=422,
+                error_category="validation_error",
+                code="unresolved_purchase_order",
+                message="Cannot materialize goods_receipt_line: parent GoodsReceipt has no resolved PurchaseOrderReference.",
+            )
 
-        unresolved_grl: dict[str, Any] = dict(unknown_fields)
-        pol_id: uuid.UUID | None = None
+        # 2) Lock PurchaseOrderReference -> PurchaseOrderLines (id asc) -> GoodsReceipt
+        po_locked = db.execute(
+            select(PurchaseOrderReference)
+            .where(
+                PurchaseOrderReference.id == gr_lookup.purchase_order_reference_id,
+                PurchaseOrderReference.organization_id == org_id,
+            )
+            .with_for_update()
+        ).scalar_one_or_none()
+        if po_locked is None:
+            raise RCHError(
+                status_code=422,
+                error_category="validation_error",
+                code="unresolved_purchase_order",
+                message="Cannot materialize goods_receipt_line: PurchaseOrderReference was not found.",
+            )
+        po_lines_locked = list(
+            db.execute(
+                select(PurchaseOrderLine)
+                .where(
+                    PurchaseOrderLine.organization_id == org_id,
+                    PurchaseOrderLine.purchase_order_id == po_locked.id,
+                )
+                .order_by(PurchaseOrderLine.id.asc())
+                .with_for_update()
+            )
+            .scalars()
+            .all()
+        )
+        gr_row = db.execute(
+            select(GoodsReceipt)
+            .where(
+                GoodsReceipt.id == gr_lookup.id,
+                GoodsReceipt.organization_id == org_id,
+            )
+            .with_for_update()
+        ).scalar_one()
+        if gr_row.location_id is None:
+            raise RCHError(
+                status_code=422,
+                error_category="validation_error",
+                code="unresolved_inventory_location",
+                message="Cannot materialize goods_receipt_line: parent GoodsReceipt has no resolved InventoryLocation.",
+            )
+
+        # Resolve PurchaseOrderLine from already-locked po_lines_locked
+        pol: PurchaseOrderLine | None = None
         pol_ext = canonical_data.get("purchase_order_line_ext_id")
+        sku = canonical_data.get("sku")
+        po_lines_by_id = {p.id: p for p in po_lines_locked}
         if pol_ext:
             pol_link = db.execute(
                 select(ExternalRecordLink).where(
@@ -1548,48 +1714,196 @@ def _upsert_canonical_from_mapped(
                 )
             ).scalar_one_or_none()
             if pol_link is not None:
-                pol_id = pol_link.canonical_entity_id
-            else:
-                unresolved_grl["unresolved_purchase_order_line_ext_id"] = str(pol_ext)
+                pol = po_lines_by_id.get(pol_link.canonical_entity_id)
+                if pol is None:
+                    # Check if it belongs to another PO in this tenant
+                    other_pol = db.execute(
+                        select(PurchaseOrderLine).where(
+                            PurchaseOrderLine.id == pol_link.canonical_entity_id,
+                            PurchaseOrderLine.organization_id == org_id,
+                        )
+                    ).scalar_one_or_none()
+                    if other_pol is not None:
+                        raise RCHError(
+                            status_code=422,
+                            error_category="validation_error",
+                            code="purchase_order_line_mismatch",
+                            message="PurchaseOrderLine does not belong to the GoodsReceipt's PurchaseOrderReference.",
+                        )
+        if pol is None and not pol_ext and sku:
+            sku_norm = str(sku).strip().lower()
+            pol_matches = [p for p in po_lines_locked if p.sku and p.sku.strip().lower() == sku_norm]
+            if len(pol_matches) == 1:
+                pol = pol_matches[0]
+            elif len(pol_matches) > 1:
+                raise RCHError(
+                    status_code=422,
+                    error_category="validation_error",
+                    code="ambiguous_purchase_order_line",
+                    message=f"Multiple PurchaseOrderLine records matched SKU '{sku}' on this PO.",
+                )
+        if pol is None:
+            raise RCHError(
+                status_code=422,
+                error_category="validation_error",
+                code="unresolved_purchase_order_line",
+                message="Cannot materialize goods_receipt_line: PurchaseOrderLine could not be resolved.",
+            )
 
-        prod_id = None
-        sku = canonical_data.get("sku")
+        # Resolve and validate Product against PurchaseOrderLine
+        prod: Product | None = None
         if sku:
             prod = db.execute(
-                select(Product).where(Product.organization_id == org_id, Product.sku == str(sku))
+                select(Product).where(
+                    Product.organization_id == org_id,
+                    func.lower(Product.sku) == str(sku).strip().lower(),
+                )
             ).scalar_one_or_none()
-            if prod is not None:
-                prod_id = prod.id
-            else:
-                unresolved_grl["unresolved_product_sku"] = str(sku)
+            if prod is None:
+                raise RCHError(
+                    status_code=422,
+                    error_category="validation_error",
+                    code="unresolved_product",
+                    message=f"Cannot materialize goods_receipt_line: product SKU '{sku}' was not found.",
+                )
+        elif pol.product_id is not None:
+            prod = db.execute(
+                select(Product).where(
+                    Product.id == pol.product_id,
+                    Product.organization_id == org_id,
+                )
+            ).scalar_one_or_none()
 
+        if prod is None:
+            raise RCHError(
+                status_code=422,
+                error_category="validation_error",
+                code="unresolved_product",
+                message="Cannot materialize goods_receipt_line: Product could not be resolved.",
+            )
+        if pol.product_id is not None and prod.id != pol.product_id:
+            raise RCHError(
+                status_code=422,
+                error_category="validation_error",
+                code="product_mismatch_with_po_line",
+                message="Received product does not match the PurchaseOrderLine product.",
+            )
+        if pol.sku and sku and pol.sku.strip().lower() != str(sku).strip().lower():
+            raise RCHError(
+                status_code=422,
+                error_category="validation_error",
+                code="product_mismatch_with_po_line",
+                message="Received SKU does not match the PurchaseOrderLine SKU.",
+            )
+
+        # Validate UOM compatibility
+        grl_uom = str(canonical_data["uom"]).strip() if canonical_data.get("uom") else None
+        if grl_uom and pol.uom and grl_uom.lower() != pol.uom.strip().lower():
+            raise RCHError(
+                status_code=422,
+                error_category="validation_error",
+                code="uom_mismatch",
+                message=f"Receipt UOM '{grl_uom}' does not match PurchaseOrderLine UOM '{pol.uom}'.",
+            )
+
+        # Validate explicit receipt quantity semantics
         rec_qty = _decimal_or_default(canonical_data.get("received_quantity"), Decimal("0"))
-        acc_qty = (
-            Decimal(str(canonical_data["accepted_quantity"]))
-            if canonical_data.get("accepted_quantity") is not None
-            else None
-        )
+        if canonical_data.get("accepted_quantity") is None:
+            raise RCHError(
+                status_code=422,
+                error_category="validation_error",
+                code="invalid_receipt_quantity",
+                message="accepted_quantity must be explicitly provided for goods_receipt_line.",
+            )
+        acc_qty = Decimal(str(canonical_data["accepted_quantity"]))
         rej_qty = (
             Decimal(str(canonical_data["rejected_quantity"]))
             if canonical_data.get("rejected_quantity") is not None
+            else Decimal("0")
+        )
+        dmg_qty = (
+            Decimal(str(canonical_data["damaged_quantity"]))
+            if canonical_data.get("damaged_quantity") is not None
+            else Decimal("0")
+        )
+
+        if rec_qty < 0 or acc_qty < 0 or rej_qty < 0 or dmg_qty < 0:
+            raise RCHError(
+                status_code=422,
+                error_category="validation_error",
+                code="negative_receipt_quantity",
+                message="Receipt quantities (received, accepted, rejected, damaged) must be nonnegative.",
+            )
+        if acc_qty > rec_qty or (acc_qty + rej_qty + dmg_qty) > rec_qty:
+            raise RCHError(
+                status_code=422,
+                error_category="validation_error",
+                code="invalid_receipt_quantity",
+                message="accepted_quantity + rejected_quantity + damaged_quantity cannot exceed received_quantity.",
+            )
+
+        # Re-query ExternalRecordLink AFTER acquiring parent GoodsReceipt & PurchaseOrderLine
+        # row locks so concurrent duplicate deliveries see the committed link and serialize cleanly.
+        current_link = db.execute(
+            select(ExternalRecordLink).where(
+                ExternalRecordLink.organization_id == org_id,
+                ExternalRecordLink.connection_id == event.connection_id,
+                ExternalRecordLink.external_resource == event.external_resource,
+                ExternalRecordLink.external_record_id == event.external_record_id,
+            )
+        ).scalar_one_or_none()
+        if current_link is not None:
+            link = current_link
+
+        grl = (
+            db.execute(
+                select(GoodsReceiptLine)
+                .where(
+                    GoodsReceiptLine.id == link.canonical_entity_id,
+                    GoodsReceiptLine.organization_id == org_id,
+                )
+                .with_for_update()
+            ).scalar_one_or_none()
+            if link
             else None
         )
-        grl = db.get(GoodsReceiptLine, link.canonical_entity_id) if link else None
+
+        # Cumulative over-receipt check across all receipts for this PurchaseOrderLine
+        existing_received_q = select(func.coalesce(func.sum(GoodsReceiptLine.received_quantity), 0)).where(
+            GoodsReceiptLine.organization_id == org_id,
+            GoodsReceiptLine.purchase_order_line_id == pol.id,
+        )
+        if grl is not None:
+            existing_received_q = existing_received_q.where(GoodsReceiptLine.id != grl.id)
+        existing_received = Decimal(str(db.execute(existing_received_q).scalar_one() or 0))
+        if existing_received + rec_qty > pol.quantity:
+            raise RCHError(
+                status_code=422,
+                error_category="validation_error",
+                code="over_receipt_not_permitted",
+                message=(
+                    f"Cumulative received quantity ({existing_received + rec_qty}) exceeds "
+                    f"PurchaseOrderLine ordered quantity ({pol.quantity})."
+                ),
+            )
+
         if grl is None:
             grl = GoodsReceiptLine(
                 organization_id=org_id,
-                goods_receipt_id=gr_id,
-                purchase_order_line_id=pol_id,
-                product_id=prod_id,
-                sku=str(sku) if sku else None,
+                goods_receipt_id=gr_row.id,
+                purchase_order_line_id=pol.id,
+                product_id=prod.id,
+                sku=prod.sku,
                 received_quantity=rec_qty,
                 accepted_quantity=acc_qty,
                 rejected_quantity=rej_qty,
-                uom=canonical_data.get("uom"),
+                damaged_quantity=dmg_qty,
+                uom=grl_uom or pol.uom or prod.uom,
+                accounting_status="pending",
                 schema_version=CANONICAL_SCHEMA_VERSION,
                 provenance=provenance,
                 extensions=extensions,
-                unknown_fields=unresolved_grl,
+                unknown_fields=dict(unknown_fields),
             )
             db.add(grl)
             db.flush()
@@ -1604,12 +1918,246 @@ def _upsert_canonical_from_mapped(
                     "received_quantity": rec_qty,
                     "accepted_quantity": acc_qty,
                     "rejected_quantity": rej_qty,
-                    "uom": canonical_data.get("uom"),
+                    "damaged_quantity": dmg_qty,
+                    "uom": grl_uom or pol.uom or prod.uom,
                 },
-                numeric_fields=frozenset({"received_quantity", "accepted_quantity", "rejected_quantity"}),
+                numeric_fields=frozenset(
+                    {"received_quantity", "accepted_quantity", "rejected_quantity", "damaged_quantity"}
+                ),
             )
             if applied:
                 grl.provenance = provenance
+
+        # Atomic, idempotent inventory accounting for accepted_quantity
+        existing_receipt_mv = db.execute(
+            select(StockMovement).where(
+                StockMovement.organization_id == org_id,
+                StockMovement.movement_type == "receipt",
+                StockMovement.reference_type == "goods_receipt_line",
+                StockMovement.reference_id == str(grl.id),
+            )
+        ).scalar_one_or_none()
+
+        if existing_receipt_mv is not None or grl.accounting_status == "accounted":
+            grl.accounting_status = "accounted"
+            grl.accounted_at = grl.accounted_at or utcnow()
+        elif acc_qty == Decimal("0"):
+            grl.accounting_status = "skipped_zero_accepted"
+            grl.accounted_at = utcnow()
+        else:
+            # Lock PurchaseRequest -> SalesOrder -> SalesOrderLines -> WorkflowExecution BEFORE InventoryBalance
+            from app.modules.workflow_engine.models import WorkflowExecution
+
+            pr_locked: PurchaseRequest | None = None
+            order_locked: SalesOrder | None = None
+            so_lines_locked: list[SalesOrderLine] = []
+            wf_locked: WorkflowExecution | None = None
+            if po_locked.purchase_request_id is not None:
+                pr_locked = db.execute(
+                    select(PurchaseRequest)
+                    .where(
+                        PurchaseRequest.id == po_locked.purchase_request_id,
+                        PurchaseRequest.organization_id == org_id,
+                    )
+                    .with_for_update()
+                ).scalar_one_or_none()
+                if pr_locked is not None and pr_locked.sales_order_id is not None:
+                    order_locked = db.execute(
+                        select(SalesOrder)
+                        .where(
+                            SalesOrder.id == pr_locked.sales_order_id,
+                            SalesOrder.organization_id == org_id,
+                        )
+                        .with_for_update()
+                    ).scalar_one_or_none()
+                    if order_locked is not None:
+                        so_lines_locked = list(
+                            db.execute(
+                                select(SalesOrderLine)
+                                .where(
+                                    SalesOrderLine.organization_id == org_id,
+                                    SalesOrderLine.sales_order_id == order_locked.id,
+                                )
+                                .order_by(SalesOrderLine.id.asc())
+                                .with_for_update()
+                            )
+                            .scalars()
+                            .all()
+                        )
+                        wf_locked = db.execute(
+                            select(WorkflowExecution)
+                            .where(
+                                WorkflowExecution.organization_id == org_id,
+                                WorkflowExecution.context_payload["sales_order_id"].astext == str(order_locked.id),
+                                WorkflowExecution.status.in_(
+                                    ("awaiting_receipt", "partially_received", "completed")
+                                ),
+                            )
+                            .order_by(WorkflowExecution.started_at.desc())
+                            .with_for_update()
+                        ).scalar_one_or_none()
+
+            bal = db.execute(
+                select(InventoryBalance)
+                .where(
+                    InventoryBalance.organization_id == org_id,
+                    InventoryBalance.product_id == prod.id,
+                    InventoryBalance.location_id == gr_row.location_id,
+                )
+                .with_for_update()
+            ).scalar_one_or_none()
+            if bal is None:
+                raise RCHError(
+                    status_code=409,
+                    error_category="inventory_reconciliation_error",
+                    code="inventory_balance_missing",
+                    message=(
+                        f"InventoryBalance missing for product '{prod.id}' at location "
+                        f"'{gr_row.location_id}' during goods receipt accounting."
+                    ),
+                )
+            new_on_hand = bal.on_hand_qty + acc_qty
+            new_available = new_on_hand - bal.reserved_qty
+            if new_on_hand < 0 or bal.reserved_qty < 0 or new_available < 0:
+                raise RCHError(
+                    status_code=409,
+                    error_category="inventory_reconciliation_error",
+                    code="inventory_invariant_violation",
+                    message=(
+                        f"Inventory invariant violation during goods receipt accounting: "
+                        f"on_hand={new_on_hand}, reserved={bal.reserved_qty}, available={new_available}."
+                    ),
+                )
+            bal.on_hand_qty = new_on_hand
+            bal.available_qty = new_available
+            bal.as_of_timestamp = utcnow()
+            db.add(
+                StockMovement(
+                    organization_id=org_id,
+                    product_id=prod.id,
+                    location_id=gr_row.location_id,
+                    movement_type="receipt",
+                    quantity_delta=acc_qty,
+                    reference_type="goods_receipt_line",
+                    reference_id=str(grl.id),
+                    schema_version=CANONICAL_SCHEMA_VERSION,
+                )
+            )
+            grl.accounting_status = "accounted"
+            grl.accounted_at = utcnow()
+            record_audit_event(
+                db,
+                organization_id=org_id,
+                actor_user_id=None,
+                connection_id=event.connection_id,
+                correlation_id=event.correlation_id,
+                operation="goods_receipt.inventory_accounted",
+                result="success",
+                message=f"Accounted {acc_qty} accepted units for GoodsReceiptLine '{grl.id}'.",
+                details={
+                    "goods_receipt_id": str(gr_row.id),
+                    "goods_receipt_line_id": str(grl.id),
+                    "purchase_order_line_id": str(pol.id),
+                    "product_id": str(prod.id),
+                    "location_id": str(gr_row.location_id),
+                    "accepted_quantity": float(acc_qty),
+                    "rejected_quantity": float(rej_qty),
+                    "damaged_quantity": float(dmg_qty),
+                },
+            )
+
+            # Allocate newly accounted accepted_quantity to the linked SalesOrder's outstanding demand
+            comp_state = (wf_locked.context_payload or {}).get("compensation_state") if wf_locked is not None else None
+            order_loc = None
+            if order_locked is not None:
+                order_loc = (order_locked.extensions or {}).get("location_id") or (
+                    (wf_locked.context_payload or {}).get("location_id") if wf_locked is not None else None
+                )
+            can_allocate = (
+                order_locked is not None
+                and order_locked.status not in ("cancelled", "failed")
+                and comp_state not in ("pending", "uncertain", "external_released", "needs_human_intervention", "completed")
+                and (order_loc is None or str(order_loc) == str(gr_row.location_id))
+            )
+            if can_allocate:
+                remaining_to_alloc = acc_qty
+                for sol in so_lines_locked:
+                    if remaining_to_alloc <= 0:
+                        break
+                    if sol.product_id != prod.id:
+                        continue
+                    existing_sol_res = list(
+                        db.execute(
+                            select(Reservation).where(
+                                Reservation.organization_id == org_id,
+                                Reservation.sales_order_id == order_locked.id,
+                                Reservation.sales_order_line_id == sol.id,
+                                Reservation.status.in_(("pending", "confirmed", "uncertain")),
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                    already_reserved = sum((r.quantity for r in existing_sol_res), Decimal("0"))
+                    outstanding = max(sol.quantity - already_reserved, Decimal("0"))
+                    alloc_qty = min(remaining_to_alloc, outstanding, bal.available_qty)
+                    if alloc_qty > 0:
+                        new_res = Reservation(
+                            organization_id=org_id,
+                            sales_order_id=order_locked.id,
+                            sales_order_line_id=sol.id,
+                            workflow_execution_id=wf_locked.id if wf_locked is not None else None,
+                            product_id=prod.id,
+                            location_id=gr_row.location_id,
+                            quantity=alloc_qty,
+                            status="confirmed",
+                            schema_version=CANONICAL_SCHEMA_VERSION,
+                        )
+                        db.add(new_res)
+                        db.flush()
+                        bal.reserved_qty = bal.reserved_qty + alloc_qty
+                        bal.available_qty = bal.on_hand_qty - bal.reserved_qty
+                        db.add(
+                            StockMovement(
+                                organization_id=org_id,
+                                product_id=prod.id,
+                                location_id=gr_row.location_id,
+                                movement_type="reservation",
+                                quantity_delta=-alloc_qty,
+                                reference_type="reservation",
+                                reference_id=str(new_res.id),
+                                schema_version=CANONICAL_SCHEMA_VERSION,
+                            )
+                        )
+                        remaining_to_alloc -= alloc_qty
+                        record_audit_event(
+                            db,
+                            organization_id=org_id,
+                            actor_user_id=None,
+                            connection_id=event.connection_id,
+                            workflow_execution_id=wf_locked.id if wf_locked is not None else None,
+                            correlation_id=event.correlation_id,
+                            operation="goods_receipt.order_allocated",
+                            result="success",
+                            message=f"Allocated {alloc_qty} received units to SalesOrder '{order_locked.order_number}'.",
+                            details={
+                                "goods_receipt_line_id": str(grl.id),
+                                "sales_order_id": str(order_locked.id),
+                                "sales_order_line_id": str(sol.id),
+                                "reservation_id": str(new_res.id),
+                                "allocated_quantity": float(alloc_qty),
+                            },
+                        )
+        db.flush()
+        from app.modules.workflow_engine.service import reconcile_procurement_lifecycle
+
+        reconcile_procurement_lifecycle(
+            db,
+            org_id,
+            gr_row.purchase_order_reference_id,
+            connection_id=event.connection_id,
+            correlation_id=event.correlation_id,
+        )
         entity_id = grl.id
     else:
         raise RCHError(
@@ -1653,6 +2201,25 @@ def _upsert_canonical_from_mapped(
         link.last_synced_hash = event.payload_hash
         link.last_synced_at = utcnow()
     db.flush()
+    from app.modules.governance.history_service import ENTITY_DOMAIN_MAP, record_historical_event
+
+    record_historical_event(
+        db,
+        organization_id=org_id,
+        domain=ENTITY_DOMAIN_MAP.get(entity_type, "sales"),
+        event_type=f"sync.{entity_type}.upserted",
+        canonical_entity_type=entity_type,
+        canonical_entity_id=entity_id,
+        idempotency_key=f"sync:{event.id}",
+        sku=canonical_data.get("sku"),
+        source_connection_id=event.connection_id,
+        external_record_id=event.external_record_id,
+        collection_method="sync",
+        unit=canonical_data.get("uom"),
+        unit_price=canonical_data.get("unit_price") or canonical_data.get("unit_cost"),
+        currency=canonical_data.get("currency"),
+        payload=canonical_data,
+    )
     return _UpsertResult(entity_id=entity_id)
 
 
@@ -2405,11 +2972,34 @@ def trigger_sync_run(
             if event_ids:
                 dispatch_pending_outbox(db, limit=100)
         db.refresh(run)
+        from app.modules.telegram.service import notify_tenant_event
+
+        if run.status in ("completed", "failed"):
+            notify_tenant_event(
+                db,
+                organization_id=ctx.organization_id,
+                category="sync_events",
+                title=f"Sync {run.status.capitalize()}",
+                message=(
+                    f"Resource '{run.external_resource}' -> '{run.canonical_entity_type}' "
+                    f"finished with status '{run.status}' ({run.events_processed} processed, {run.events_failed} failed)."
+                ),
+            )
+            db.commit()
         return _run_to_resp(run)
     except Exception as exc:
         run.status = "failed"
         run.error_message = exc.message if isinstance(exc, RCHError) else str(exc)
         run.completed_at = utcnow()
+        from app.modules.telegram.service import notify_tenant_event
+
+        notify_tenant_event(
+            db,
+            organization_id=ctx.organization_id,
+            category="sync_events",
+            title="Sync Failed",
+            message=f"Sync run for '{run.external_resource}' failed: {run.error_message}",
+        )
         db.commit()
         db.refresh(run)
         raise
@@ -2579,12 +3169,22 @@ def _is_safe_poll_resource(res: dict[str, Any]) -> bool:
     if method == "POST":
         path = str(res.get("path") or "").strip().lower()
         extra = res.get("extra") if isinstance(res.get("extra"), dict) else {}
-        return (
+        if (
             name.startswith("list_")
             and (path == "/jsonrpc" or path.endswith("/jsonrpc"))
             and extra.get("odoo_method") == "search_read"
             and bool(extra.get("odoo_model"))
-        )
+        ):
+            return True
+        protocol = str(res.get("protocol") or "").strip().lower()
+        op_type = str(res.get("operation_type") or "").strip().lower()
+        if (
+            (protocol in ("graphql", "soap") or path in ("/graphql", "/soap") or path.endswith(("/graphql", "/soap")))
+            and op_type not in ("create", "update", "delete", "mutation")
+            and name.startswith(("list_", "read_", "get_", "discover_", "search_", "find_"))
+        ):
+            return True
+        return False
 
     return False
 

@@ -440,6 +440,8 @@ def test_live_odoo18_connectivity_models_pagination_and_discovery(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    if os.environ.get("RCH_RUN_LIVE_ODOO_TESTS") != "1":
+        pytest.skip("Set RCH_RUN_LIVE_ODOO_TESTS=1 to opt in to the local Odoo integration test")
     api_key, username, base_url = _load_odoo_env_from_env_or_local()
     if not api_key or not username:
         pytest.skip("ODOO_API_KEY / ODOO_USERNAME not configured locally")

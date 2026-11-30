@@ -77,6 +77,12 @@ class OAuthCallbackRequest(BaseModel):
 class HealthCheckRequest(BaseModel):
     resource_name: str | None = None
     probe_path: str | None = None
+    probe_method: str | None = Field(default=None, pattern=r"^(GET|HEAD|POST)$")
+
+
+class HealthCheckItem(BaseModel):
+    status: str  # passed | failed | pending | not_applicable | not_tested
+    detail: str | None = None
 
 
 class HealthCheckResponse(BaseModel):
@@ -87,3 +93,4 @@ class HealthCheckResponse(BaseModel):
     error_category: str | None = None
     message: str
     checked_at: datetime
+    checks: dict[str, HealthCheckItem] = Field(default_factory=dict)

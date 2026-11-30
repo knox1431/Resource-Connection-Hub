@@ -28,6 +28,9 @@ SENSITIVE_KEY_FRAGMENTS = (
 )
 
 _HEADER_BEARER_RE = re.compile(r"(?i)(Bearer|Basic)\s+[A-Za-z0-9\-._~+/]+=*")
+_TELEGRAM_BOT_PATH_RE = re.compile(
+    r"(?i)(https://api\.telegram\.org/bot)[0-9]+(?::|%3a)[A-Za-z0-9_-]+"
+)
 _INLINE_SECRET_RE = re.compile(
     r"(?i)(access_token|refresh_token|client_secret|api_key|password|token)\s*[:=]\s*['\"]?[^\s,'\"&}]+['\"]?"
 )
@@ -59,7 +62,7 @@ def is_sensitive_key(key: str) -> bool:
 def redact_string(value: str) -> str:
     redacted = _HEADER_BEARER_RE.sub(r"\1 [REDACTED]", value)
     redacted = _INLINE_SECRET_RE.sub(r"\1=[REDACTED]", redacted)
-    return redacted
+    return _TELEGRAM_BOT_PATH_RE.sub(r"\1[REDACTED]", redacted)
 
 
 def redact_data(value: Any, *, max_depth: int = 12) -> Any:

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Response
 from fastapi.middleware.cors import CORSMiddleware
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from sqlalchemy import func, select, text
@@ -30,8 +30,10 @@ from app.modules.integration_engine.router import router as integration_engine_r
 from app.modules.mapping_engine.router import router as mapping_engine_router
 from app.modules.ownership.models import OwnershipConflict
 from app.modules.ownership.router import router as ownership_router
+from app.modules.super_admin.router import router as super_admin_router
 from app.modules.sync_engine.models import SyncEvent, SyncRun
 from app.modules.sync_engine.router import router as sync_engine_router
+from app.modules.telegram.router import router as telegram_router
 from app.modules.workflow_engine.models import WorkflowExecution
 from app.modules.workflow_engine.router import router as workflow_engine_router
 
@@ -64,26 +66,24 @@ def create_app() -> FastAPI:
 
     register_exception_handlers(app)
 
-    @app.get("/health", tags=["System"])
-    def health(db: Session = Depends(get_db)) -> dict[str, Any]:
+    @app.get("/health", tags=["System"], responses={503: {"description": "Dependency unavailable"}})
+    def health(response: Response, db: Session = Depends(get_db)) -> dict[str, Any]:
         db_ok = True
-        db_detail = "ok"
         try:
             db.execute(text("SELECT 1"))
-        except Exception as exc:
+        except Exception:
             db_ok = False
-            db_detail = str(exc)
 
-        redis_ok, redis_detail = check_redis_health()
-        rabbit_ok, rabbit_detail = check_rabbitmq_health()
-        overall = "ok" if (db_ok and redis_ok and rabbit_ok) else "degraded"
+        redis_ok, _ = check_redis_health()
+        rabbit_ok, _ = check_rabbitmq_health()
+        services = {"postgres": db_ok, "redis": redis_ok, "rabbitmq": rabbit_ok}
+        healthy = all(services.values())
+        if not healthy:
+            response.status_code = 503
         return {
-            "status": overall,
-            "services": {
-                "postgres": {"ok": db_ok, "detail": db_detail},
-                "redis": {"ok": redis_ok, "detail": redis_detail},
-                "rabbitmq": {"ok": rabbit_ok, "detail": rabbit_detail},
-            },
+            "status": "ok" if healthy else "degraded",
+            "services": {name: {"ok": ok, "detail": "ok" if ok else "unavailable"}
+                         for name, ok in services.items()},
         }
 
     @app.get("/api/v1/overview", tags=["Overview"])
@@ -198,6 +198,8 @@ def create_app() -> FastAPI:
     app.include_router(sync_engine_router)
     app.include_router(ownership_router)
     app.include_router(workflow_engine_router)
+    app.include_router(telegram_router)
+    app.include_router(super_admin_router)
 
     FastAPIInstrumentor.instrument_app(app)
     return app

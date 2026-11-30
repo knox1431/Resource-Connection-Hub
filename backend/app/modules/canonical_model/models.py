@@ -130,6 +130,16 @@ class StockMovement(UUIDPrimaryKeyMixin, TimestampMixin, CanonicalExtensibilityM
                 "movement_type = 'release' AND reference_type = 'reservation' AND reference_id IS NOT NULL"
             ),
         ),
+        Index(
+            "uq_stock_movement_receipt_line",
+            "organization_id",
+            "reference_type",
+            "reference_id",
+            unique=True,
+            postgresql_where=text(
+                "movement_type = 'receipt' AND reference_type = 'goods_receipt_line' AND reference_id IS NOT NULL"
+            ),
+        ),
     )
 
     organization_id: Mapped[uuid.UUID] = mapped_column(
@@ -348,6 +358,18 @@ class GoodsReceipt(UUIDPrimaryKeyMixin, TimestampMixin, CanonicalExtensibilityMi
 
 class GoodsReceiptLine(UUIDPrimaryKeyMixin, TimestampMixin, CanonicalExtensibilityMixin, Base):
     __tablename__ = "goods_receipt_lines"
+    __table_args__ = (
+        CheckConstraint("received_quantity >= 0", name="ck_grl_received_nonneg"),
+        CheckConstraint(
+            "accepted_quantity IS NULL OR accepted_quantity >= 0",
+            name="ck_grl_accepted_nonneg",
+        ),
+        CheckConstraint(
+            "rejected_quantity IS NULL OR rejected_quantity >= 0",
+            name="ck_grl_rejected_nonneg",
+        ),
+        CheckConstraint("damaged_quantity >= 0", name="ck_grl_damaged_nonneg"),
+    )
 
     organization_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True
@@ -365,7 +387,10 @@ class GoodsReceiptLine(UUIDPrimaryKeyMixin, TimestampMixin, CanonicalExtensibili
     received_quantity: Mapped[Decimal] = mapped_column(Numeric(14, 4), nullable=False, default=Decimal("0"))
     accepted_quantity: Mapped[Decimal | None] = mapped_column(Numeric(14, 4), nullable=True)
     rejected_quantity: Mapped[Decimal | None] = mapped_column(Numeric(14, 4), nullable=True)
+    damaged_quantity: Mapped[Decimal] = mapped_column(Numeric(14, 4), nullable=False, default=Decimal("0"))
     uom: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    accounting_status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
+    accounted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class ExternalRecordLink(UUIDPrimaryKeyMixin, TimestampMixin, Base):

@@ -32,6 +32,7 @@ const NAV_ITEMS: NavItem[] = [
   { href: "/identity-review", label: "Review Conflicts", group: "operations", keywords: "identity resolution ambiguity duplicates review matches", allowedRoles: OPERATOR_ROLES },
   { href: "/mappings", label: "Field Mapping", group: "operations", keywords: "field matching transform rules" },
   { href: "/stock-policies", label: "Source of Truth", group: "operations", keywords: "stock policies ownership conflicts" },
+  { href: "/telegram", label: "Telegram Bot", group: "operations", keywords: "telegram byob bot notifications approvals" },
   { href: "/audit", label: "Team & Permissions", group: "admin", keywords: "audit settings members governance privacy activity" },
 ];
 
@@ -101,6 +102,13 @@ function NavIcon({ href }: { href: string }) {
           <rect x="10" y="2.5" width="4" height="3.5" rx="1" />
           <rect x="6" y="10" width="4" height="3.5" rx="1" />
           <path d="M4 6v2h8V6M8 8v2" />
+        </svg>
+      );
+    case "/telegram":
+      return (
+        <svg {...common}>
+          <path d="M14 2L7.5 8.5" />
+          <path d="M14 2l-4 12-2.5-5.5L2 6l12-4z" />
         </svg>
       );
     case "/stock-policies":
@@ -428,7 +436,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     className="input mono"
                     type="text"
                     required
-                    pattern="^[a-z0-9][a-z0-9-]*$"
+                    pattern="^[a-z0-9](?:[a-z0-9]|-)*$"
                     placeholder="acme-ops"
                     value={orgSlug}
                     onChange={(e) => setOrgSlug(e.target.value)}
@@ -447,6 +455,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </div>
       </div>
     );
+  }
+
+  if (pathname === "/super-admin" || pathname.startsWith("/super-admin/")) {
+    return <>{children}</>;
   }
 
   const isNavActive = (href: string) => {

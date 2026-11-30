@@ -62,7 +62,13 @@ export default function ConnectionConfigurationPage() {
   const [clientId, setClientId] = useState("");
   const [clientSecret, setClientSecret] = useState("");
   const [tokenUrl, setTokenUrl] = useState("");
+  const [authorizeUrl, setAuthorizeUrl] = useState("");
+  const [redirectUri, setRedirectUri] = useState("http://localhost:3000/oauth/callback");
   const [scopesInput, setScopesInput] = useState("read:all");
+  const [pkceState, setPkceState] = useState<{ authorization_url: string; state: string } | null>(null);
+  const [pkceCode, setPkceCode] = useState("");
+  const [startingPkce, setStartingPkce] = useState(false);
+  const [completingPkce, setCompletingPkce] = useState(false);
 
   const [defJson, setDefJson] = useState("");
   const [openapiSpec, setOpenapiSpec] = useState("");
@@ -255,6 +261,68 @@ export default function ConnectionConfigurationPage() {
       setError(err instanceof RchApiError ? err.message : "Refresh failed.");
     } finally {
       setRefreshingToken(false);
+    }
+  }
+
+  async function handleStartOAuthPkce(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setNotice(null);
+    setStartingPkce(true);
+    try {
+      const res = await apiRequest<{
+        authorization_url: string;
+        state: string;
+        code_challenge_method: string;
+        expires_at: string;
+      }>(`/api/v1/connections/${connectionId}/oauth/authorize`, {
+        method: "POST",
+        body: JSON.stringify({
+          authorize_url: authorizeUrl.trim(),
+          token_url: tokenUrl.trim(),
+          client_id: clientId.trim(),
+          client_secret: clientSecret.trim() || null,
+          redirect_uri: redirectUri.trim(),
+          scopes: scopesInput
+            .split(/[\s,]+/)
+            .map((s) => s.trim())
+            .filter(Boolean),
+        }),
+      });
+      setPkceState({ authorization_url: res.authorization_url, state: res.state });
+      setNotice("OAuth 2.0 PKCE session initiated. Open the authorization URL and paste the returned code below.");
+    } catch (err) {
+      setError(err instanceof RchApiError ? err.message : "Failed to start OAuth PKCE.");
+    } finally {
+      setStartingPkce(false);
+    }
+  }
+
+  async function handleCompleteOAuthPkce(e: React.FormEvent) {
+    e.preventDefault();
+    if (!pkceState) return;
+    setError(null);
+    setNotice(null);
+    setCompletingPkce(true);
+    try {
+      const res = await apiRequest<CredentialSummaryItem>(
+        `/api/v1/connections/${connectionId}/oauth/callback`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            code: pkceCode.trim(),
+            state: pkceState.state,
+          }),
+        }
+      );
+      setPkceCode("");
+      setPkceState(null);
+      setNotice(`Stored OAuth 2.0 PKCE credentials (v${res.version}).`);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof RchApiError ? err.message : "OAuth callback exchange failed.");
+    } finally {
+      setCompletingPkce(false);
     }
   }
 
@@ -766,11 +834,96 @@ export default function ConnectionConfigurationPage() {
                 </div>
 
                 {connection.auth_method === "oauth2_auth_code_pkce" ? (
-                  <AlertBanner
-                    tone="info"
-                    title="OAuth 2.0 Authorization Code + PKCE"
-                    message={`Initiate authorization via POST /api/v1/connections/${connection.id}/oauth/authorize and complete /oauth/callback using your provider's verified OAuth endpoints.`}
-                  />
+                  <div className="stack">
+                    <form onSubmit={handleStartOAuthPkce} className="stack">
+                      <div className="field">
+                        <label className="label" htmlFor="pkce-client-id">Client ID</label>
+                        <input
+                          id="pkce-client-id"
+                          className="input mono"
+                          required
+                          value={clientId}
+                          onChange={(e) => setClientId(e.target.value)}
+                        />
+                      </div>
+                      <div className="field">
+                        <label className="label" htmlFor="pkce-auth-url">Authorize URL</label>
+                        <input
+                          id="pkce-auth-url"
+                          className="input mono"
+                          required
+                          placeholder="https://provider.example.com/oauth/authorize"
+                          value={authorizeUrl}
+                          onChange={(e) => setAuthorizeUrl(e.target.value)}
+                        />
+                      </div>
+                      <div className="field">
+                        <label className="label" htmlFor="pkce-token-url">Token URL</label>
+                        <input
+                          id="pkce-token-url"
+                          className="input mono"
+                          required
+                          placeholder="https://provider.example.com/oauth/token"
+                          value={tokenUrl}
+                          onChange={(e) => setTokenUrl(e.target.value)}
+                        />
+                      </div>
+                      <div className="field">
+                        <label className="label" htmlFor="pkce-redirect-uri">Redirect URI</label>
+                        <input
+                          id="pkce-redirect-uri"
+                          className="input mono"
+                          required
+                          value={redirectUri}
+                          onChange={(e) => setRedirectUri(e.target.value)}
+                        />
+                      </div>
+                      <div className="field">
+                        <label className="label" htmlFor="pkce-scopes">Scopes</label>
+                        <input
+                          id="pkce-scopes"
+                          className="input mono"
+                          required
+                          value={scopesInput}
+                          onChange={(e) => setScopesInput(e.target.value)}
+                        />
+                      </div>
+                      <button className="btn btn-primary" type="submit" disabled={startingPkce}>
+                        {startingPkce ? "Starting PKCE..." : "Start OAuth 2.0 PKCE"}
+                      </button>
+                    </form>
+                    {pkceState && (
+                      <form onSubmit={handleCompleteOAuthPkce} className="stack">
+                        <AlertBanner
+                          tone="info"
+                          title="Authorization URL Ready"
+                          message={`State: ${pkceState.state}`}
+                        />
+                        <a
+                          href={pkceState.authorization_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="btn btn-secondary"
+                        >
+                          Open Provider Authorization Page
+                        </a>
+                        <div className="field">
+                          <label className="label" htmlFor="pkce-code">Authorization Code</label>
+                          <input
+                            id="pkce-code"
+                            className="input mono"
+                            required
+                            placeholder="Paste code from callback URL"
+                            value={pkceCode}
+                            onChange={(e) => setPkceCode(e.target.value)}
+                          />
+                        </div>
+                        <button className="btn btn-primary" type="submit" disabled={completingPkce}>
+                          {completingPkce ? "Exchanging Code..." : "Complete OAuth Callback"}
+                        </button>
+                      </form>
+                    )}
+                  </div>
                 ) : (
                   <form onSubmit={handleStoreCredential} className="stack">
                     {connection.auth_method === "api_key" && (

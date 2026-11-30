@@ -49,6 +49,11 @@ def test_webhook_signature_duplicate_delivery_and_loop_prevention(
             ],
         },
     ).json()
+    dry_run = client.post(
+        f"/api/v1/mappings/{m['id']}/test", headers=headers,
+        json={"sample_payload": {"ext_id": "C-1", "company_name": "Fixture Customer", "contact_email": "buyer@example.com"}},
+    )
+    assert dry_run.status_code == 200 and dry_run.json()["valid"], dry_run.text
     assert client.post(f"/api/v1/mappings/{m['id']}/activate", headers=headers).status_code == 200
 
     event_payload = {
@@ -130,6 +135,11 @@ def test_manual_sync_checkpoint_and_retry_dead_letter_replay(
             ],
         },
     ).json()
+    dry_run = client.post(
+        f"/api/v1/mappings/{m['id']}/test", headers=headers,
+        json={"sample_payload": {"ext_id": "C-1", "company_name": "Fixture Customer", "contact_email": "buyer@example.com"}},
+    )
+    assert dry_run.status_code == 200 and dry_run.json()["valid"], dry_run.text
     assert client.post(f"/api/v1/mappings/{m['id']}/activate", headers=headers).status_code == 200
 
     # 1. Trigger manual sync from Generic Local Test Provider -> persists canonical customers + checkpoint

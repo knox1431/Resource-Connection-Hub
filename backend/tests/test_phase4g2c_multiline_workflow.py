@@ -366,7 +366,7 @@ def test_13_14_15_multiline_pr_po_lines_and_unsupported_capability(
         json={"decision": "approve", "notes": "Approved multi-line PO"},
     )
     assert app_resp.status_code == 200, app_resp.text
-    assert app_resp.json()["status"] == "completed"
+    assert app_resp.json()["status"] == "awaiting_receipt"
 
     with session_factory() as db:
         po = db.execute(select(PurchaseOrderReference).where(PurchaseOrderReference.organization_id == org_id)).scalar_one()

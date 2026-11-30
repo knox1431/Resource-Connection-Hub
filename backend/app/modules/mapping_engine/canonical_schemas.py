@@ -159,6 +159,7 @@ CANONICAL_ENTITY_SCHEMAS: dict[str, dict[str, Any]] = {
             "received_quantity": {"type": "number", "required": True, "aliases": ["qty", "quantity", "qty_done"]},
             "accepted_quantity": {"type": "number", "required": False, "aliases": ["accepted_qty"]},
             "rejected_quantity": {"type": "number", "required": False, "aliases": ["rejected_qty"]},
+            "damaged_quantity": {"type": "number", "required": False, "aliases": ["damaged_qty"]},
             "uom": {"type": "string", "required": False, "aliases": ["product_uom", "uom"]},
         },
     },

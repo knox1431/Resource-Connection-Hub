@@ -21,6 +21,8 @@ import app.modules.mapping_engine.models  # noqa: F401
 import app.modules.sync_engine.models  # noqa: F401
 import app.modules.ownership.models  # noqa: F401
 import app.modules.workflow_engine.models  # noqa: F401
+import app.modules.telegram.models  # noqa: F401
+import app.modules.super_admin.models  # noqa: F401
 
 config = context.config
 

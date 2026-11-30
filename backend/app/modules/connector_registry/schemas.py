@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field, model_validator
 
 
 class AuthMethodType(StrEnum):
+    NONE = "none"
     OAUTH2_AUTH_CODE_PKCE = "oauth2_auth_code_pkce"
     OAUTH2_CLIENT_CREDENTIALS = "oauth2_client_credentials"
     API_KEY = "api_key"

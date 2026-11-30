@@ -357,6 +357,31 @@ def upsert_inventory_balance(
         existing.unknown_fields = {**existing.unknown_fields, **unknown}
     db.flush()
     db.commit()
+    from app.modules.governance.history_service import record_inventory_snapshot
+
+    prod_obj = db.get(Product, existing.product_id)
+    unit_val = (
+        getattr(payload, "uom", None)
+        or getattr(existing, "uom", None)
+        or (existing.unknown_fields or {}).get("uom")
+        or (existing.extensions or {}).get("uom")
+        or (prod_obj.uom if prod_obj else None)
+        or ((prod_obj.unknown_fields or {}).get("uom") if prod_obj else None)
+    )
+    record_inventory_snapshot(
+        db,
+        organization_id=ctx.organization_id,
+        product_id=existing.product_id,
+        location_id=existing.location_id,
+        idempotency_key=f"inv:{existing.id}:{existing.as_of_timestamp.isoformat()}",
+        on_hand_qty=existing.on_hand_qty,
+        reserved_qty=existing.reserved_qty,
+        available_qty=existing.available_qty,
+        unit=unit_val,
+        collection_method="canonical_upsert",
+        observation_at=existing.as_of_timestamp,
+    )
+    db.commit()
     return _serialize_model(existing)
 
 

@@ -249,6 +249,15 @@ def _queue_conflict(
     )
     db.add(conflict)
     db.flush()
+    from app.modules.telegram.service import notify_tenant_event
+
+    notify_tenant_event(
+        db,
+        organization_id=organization_id,
+        category="workflow_conflict",
+        title="Data Ownership Conflict Detected",
+        message=f"Conflict on {req.entity_type}.{req.field_name} ({req.entity_id}): {reason}",
+    )
     record_audit_event(
         db,
         organization_id=organization_id,

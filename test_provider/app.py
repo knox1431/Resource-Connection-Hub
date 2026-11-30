@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import json
 import secrets
+import threading
 import time
 import uuid
 from typing import Any
@@ -142,8 +143,53 @@ class TestProviderState:
                     "updated_at": "2026-11-28T00:15:00Z",
                 }
             ],
+            "order_lines": [
+                {
+                    "ext_id": "SO-1001-L1",
+                    "order_ext_id": "SO-1001",
+                    "order_number": "SO-1001",
+                    "line_number": 1,
+                    "product_ext_id": "PROD-001",
+                    "sku_code": "VALVE-42",
+                    "quantity": 15,
+                    "unit_price": 125.50,
+                    "uom": "each",
+                    "updated_at": "2026-11-28T00:15:00Z",
+                }
+            ],
+            "vendors": [
+                {
+                    "ext_id": "VEND-001",
+                    "vendor_code": "VEND-001",
+                    "name": "Acme Test Supply",
+                    "contact_email": "sales@acme-supply-test.example",
+                    "currency": "USD",
+                    "status": "active",
+                    "updated_at": "2026-11-28T00:00:00Z",
+                }
+            ],
             "reservations": [],
             "purchase_orders": [],
+            "goods_receipts": [
+                {
+                    "ext_id": "GR-001",
+                    "receipt_number": "GR-TEST-001",
+                    "po_ext_id": "PO-001",
+                    "status": "received",
+                    "received_at": "2026-11-28T01:00:00Z",
+                    "lines": [
+                        {
+                            "line_id": "GRL-1",
+                            "sku_code": "VALVE-42",
+                            "received_quantity": 10,
+                            "accepted_quantity": 10,
+                            "rejected_quantity": 0,
+                        }
+                    ],
+                    "updated_at": "2026-11-28T01:00:00Z",
+                }
+            ],
+            "goods_receipt_lines": [],
         }
 
 
@@ -193,24 +239,31 @@ def _check_auth(
     raise HTTPException(status_code=401, detail="Unsupported authorization scheme")
 
 
+_fault_lock = threading.Lock()
+
+
 def _apply_faults() -> Response | None:
-    if state.delay_ms > 0:
-        time.sleep(state.delay_ms / 1000.0)
-    if state.rate_limit_remaining > 0:
-        state.rate_limit_remaining -= 1
-        return JSONResponse(
-            status_code=429,
-            content={"error": "rate_limit_exceeded", "message": "Simulated test provider 429"},
-            headers={"Retry-After": str(state.retry_after_seconds)},
-        )
-    if state.malformed_remaining > 0:
-        state.malformed_remaining -= 1
-        return PlainTextResponse(
-            status_code=200,
-            content='{"items": [{"ext_id": "BROKEN", "truncated": ',
-            media_type="application/json",
-        )
-    return None
+    # Claim this request's fault before an artificial delay can outlive its caller.
+    with _fault_lock:
+        delay_ms = state.delay_ms
+        resp = None
+        if state.rate_limit_remaining > 0:
+            state.rate_limit_remaining -= 1
+            resp = JSONResponse(
+                status_code=429,
+                content={"error": "rate_limit_exceeded", "message": "Simulated test provider 429"},
+                headers={"Retry-After": str(state.retry_after_seconds)},
+            )
+        elif state.malformed_remaining > 0:
+            state.malformed_remaining -= 1
+            resp = PlainTextResponse(
+                status_code=200,
+                content='{"items": [{"ext_id": "BROKEN", "truncated": ',
+                media_type="application/json",
+            )
+    if delay_ms > 0:
+        time.sleep(delay_ms / 1000.0)
+    return resp
 
 
 @app.get("/health")
@@ -224,7 +277,8 @@ def health() -> dict[str, Any]:
 
 @app.post("/__test__/reset")
 def test_reset() -> dict[str, Any]:
-    state.reset()
+    with _fault_lock:
+        state.reset()
     return {"reset": True, "provider_type": TEST_PROVIDER_BANNER}
 
 
@@ -247,26 +301,27 @@ def test_config(payload: dict[str, Any]) -> dict[str, Any]:
 
 @app.post("/__test__/faults")
 def test_faults(payload: dict[str, Any]) -> dict[str, Any]:
-    if "delay_ms" in payload:
-        state.delay_ms = int(payload["delay_ms"])
-    if "rate_limit_remaining" in payload:
-        state.rate_limit_remaining = int(payload["rate_limit_remaining"])
-    if "retry_after_seconds" in payload:
-        state.retry_after_seconds = int(payload["retry_after_seconds"])
-    if "malformed_remaining" in payload:
-        state.malformed_remaining = int(payload["malformed_remaining"])
-    if "fail_write_mode" in payload:
-        state.fail_write_mode = payload["fail_write_mode"]
-    if "fail_write_remaining" in payload:
-        state.fail_write_remaining = int(payload["fail_write_remaining"])
-    return {
-        "delay_ms": state.delay_ms,
-        "rate_limit_remaining": state.rate_limit_remaining,
-        "retry_after_seconds": state.retry_after_seconds,
-        "malformed_remaining": state.malformed_remaining,
-        "fail_write_mode": state.fail_write_mode,
-        "fail_write_remaining": state.fail_write_remaining,
-    }
+    with _fault_lock:
+        if "delay_ms" in payload:
+            state.delay_ms = int(payload["delay_ms"])
+        if "rate_limit_remaining" in payload:
+            state.rate_limit_remaining = int(payload["rate_limit_remaining"])
+        if "retry_after_seconds" in payload:
+            state.retry_after_seconds = int(payload["retry_after_seconds"])
+        if "malformed_remaining" in payload:
+            state.malformed_remaining = int(payload["malformed_remaining"])
+        if "fail_write_mode" in payload:
+            state.fail_write_mode = payload["fail_write_mode"]
+        if "fail_write_remaining" in payload:
+            state.fail_write_remaining = int(payload["fail_write_remaining"])
+        return {
+            "delay_ms": state.delay_ms,
+            "rate_limit_remaining": state.rate_limit_remaining,
+            "retry_after_seconds": state.retry_after_seconds,
+            "malformed_remaining": state.malformed_remaining,
+            "fail_write_mode": state.fail_write_mode,
+            "fail_write_remaining": state.fail_write_remaining,
+        }
 
 
 @app.post("/__test__/seed/{resource_name}")
@@ -488,6 +543,38 @@ def meta_schema(
                 "relationships": [{"field": "customer_ext_id", "target_resource": "customers"}],
             },
             {
+                "name": "order_lines",
+                "endpoint": "/api/order-lines",
+                "operations": ["read", "list"],
+                "fields": [
+                    {"name": "ext_id", "type": "string", "required": True, "read_only": True},
+                    {"name": "order_ext_id", "type": "string", "required": True, "read_only": False},
+                    {"name": "order_number", "type": "string", "required": True, "read_only": False},
+                    {"name": "line_number", "type": "integer", "required": True, "read_only": False},
+                    {"name": "sku_code", "type": "string", "required": True, "read_only": False},
+                    {"name": "quantity", "type": "number", "required": True, "read_only": False},
+                    {"name": "unit_price", "type": "number", "required": True, "read_only": False},
+                ],
+                "relationships": [
+                    {"field": "order_ext_id", "target_resource": "orders"},
+                    {"field": "sku_code", "target_resource": "products"},
+                ],
+            },
+            {
+                "name": "vendors",
+                "endpoint": "/api/vendors",
+                "operations": ["read", "list"],
+                "fields": [
+                    {"name": "ext_id", "type": "string", "required": True, "read_only": True},
+                    {"name": "vendor_code", "type": "string", "required": True, "read_only": False},
+                    {"name": "name", "type": "string", "required": True, "read_only": False},
+                    {"name": "contact_email", "type": "email", "required": False, "read_only": False},
+                    {"name": "currency", "type": "string", "required": False, "read_only": False},
+                    {"name": "status", "type": "string", "required": True, "read_only": False},
+                ],
+                "relationships": [],
+            },
+            {
                 "name": "reservations",
                 "endpoint": "/api/reservations",
                 "operations": ["read", "list", "create", "delete"],
@@ -511,6 +598,34 @@ def meta_schema(
                     {"name": "status", "type": "string", "required": True, "read_only": True},
                 ],
                 "relationships": [],
+            },
+            {
+                "name": "goods_receipts",
+                "endpoint": "/api/goods-receipts",
+                "operations": ["read", "list", "create"],
+                "fields": [
+                    {"name": "ext_id", "type": "string", "required": True, "read_only": True},
+                    {"name": "receipt_number", "type": "string", "required": True, "read_only": False},
+                    {"name": "po_ext_id", "type": "string", "required": False, "read_only": False},
+                    {"name": "status", "type": "string", "required": True, "read_only": True},
+                    {"name": "received_at", "type": "string", "required": False, "read_only": False},
+                ],
+                "relationships": [{"field": "po_ext_id", "target_resource": "purchase_orders"}],
+            },
+            {
+                "name": "goods_receipt_lines",
+                "endpoint": "/api/goods-receipt-lines",
+                "operations": ["read", "list"],
+                "fields": [
+                    {"name": "ext_id", "type": "string", "required": True, "read_only": True},
+                    {"name": "goods_receipt_ext_id", "type": "string", "required": True, "read_only": False},
+                    {"name": "sku_code", "type": "string", "required": True, "read_only": False},
+                    {"name": "received_quantity", "type": "number", "required": True, "read_only": False},
+                    {"name": "accepted_quantity", "type": "number", "required": False, "read_only": False},
+                    {"name": "rejected_quantity", "type": "number", "required": False, "read_only": False},
+                    {"name": "damaged_quantity", "type": "number", "required": False, "read_only": False},
+                ],
+                "relationships": [{"field": "goods_receipt_ext_id", "target_resource": "goods_receipts"}],
             },
         ],
     }

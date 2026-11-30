@@ -114,11 +114,126 @@ const LOCAL_TEST_PROVIDER_TEMPLATE = {
   },
 };
 
-function providerMeta(manifest: ConnectorManifestItem) {
-  if (manifest.connector_key === "hubspot-crm") {
+interface ProviderAdapterResource {
+  name?: string;
+  resource_name?: string;
+  operations?: string[];
+  supports_read?: boolean;
+  supports_write?: boolean;
+  supports_delete?: boolean;
+  supports_compensation?: boolean;
+}
+
+interface ProviderAdapterItem {
+  adapter_key: string;
+  provider_name: string;
+  product_name: string;
+  system_category: string;
+  supported_versions: string[];
+  adapter_version: string;
+  is_test_provider: boolean;
+  implementation_stage: string;
+  description: string;
+  supported_auth_methods: string[];
+  resources: ProviderAdapterResource[];
+  pagination_strategies: string[];
+  supports_webhooks: boolean;
+  webhook_signature_header: string | null;
+  supports_polling: boolean;
+  manifest_template?: Record<string, unknown>;
+}
+
+function buildManifestFromAdapter(adapter: ProviderAdapterItem): Record<string, unknown> {
+  if (adapter.manifest_template) {
+    return adapter.manifest_template;
+  }
+  const resources =
+    adapter.resources && adapter.resources.length > 0
+      ? adapter.resources.map((r) => {
+          const ops =
+            r.operations && r.operations.length > 0 ? r.operations : ["read", "list"];
+          const hasRead = ops.some((o) => o === "read" || o === "list");
+          const hasWrite = ops.some((o) => o === "create" || o === "update" || o === "reserve");
+          const hasDelete = ops.includes("delete");
+          const hasComp = ops.includes("compensate");
+          return {
+            name: r.name || r.resource_name || "records",
+            operations: ops,
+            supports_read: r.supports_read ?? hasRead,
+            supports_write: r.supports_write ?? hasWrite,
+            supports_delete: r.supports_delete ?? hasDelete,
+            supports_compensation: r.supports_compensation ?? hasComp,
+          };
+        })
+      : [
+          {
+            name: "records",
+            operations: ["read", "list"],
+            supports_read: true,
+            supports_write: false,
+            supports_delete: false,
+            supports_compensation: false,
+          },
+        ];
+
+  const allOps = Array.from(new Set(resources.flatMap((r) => r.operations)));
+  const strategies =
+    adapter.pagination_strategies && adapter.pagination_strategies.length > 0
+      ? adapter.pagination_strategies
+      : ["offset"];
+
+  return {
+    connector_key: adapter.adapter_key,
+    provider_name: adapter.provider_name,
+    product_name: adapter.product_name,
+    product_version: adapter.supported_versions?.[0] || "1.0",
+    connector_version: adapter.adapter_version || "1.0.0",
+    is_test_provider: adapter.is_test_provider,
+    description: adapter.description,
+    auth_methods:
+      adapter.supported_auth_methods && adapter.supported_auth_methods.length > 0
+        ? adapter.supported_auth_methods
+        : ["api_key"],
+    supported_resources: resources,
+    supported_operations: allOps.length > 0 ? allOps : ["read", "list"],
+    pagination_capabilities: {
+      strategies,
+      max_page_size: 100,
+      default_page_size: 50,
+    },
+    webhook_capabilities: {
+      supported: Boolean(adapter.supports_webhooks),
+      signature_verification: Boolean(
+        adapter.supports_webhooks && adapter.webhook_signature_header
+      ),
+      signature_header: adapter.supports_webhooks
+        ? adapter.webhook_signature_header
+        : null,
+      event_types: [],
+    },
+    polling_capabilities: {
+      supported: Boolean(adapter.supports_polling),
+      min_interval_seconds: 60,
+      supports_incremental_cursor: false,
+    },
+    rate_limit_behavior: {
+      requests_per_minute: 60,
+      burst_limit: 10,
+      respects_retry_after: true,
+      rate_limit_headers: [],
+    },
+  };
+}
+
+function providerMetaByKey(
+  key: string,
+  opts?: { isTest?: boolean; productName?: string; description?: string; authMethods?: string[] }
+) {
+  if (key === "hubspot-crm") {
     return {
       title: "HubSpot",
       category: "CRM",
+      group: "native" as const,
       summary: "Manages customers, contacts, deals, and line items.",
       defaultUrl: "https://api.hubapi.com",
       defaultAuth: "bearer_token",
@@ -126,10 +241,11 @@ function providerMeta(manifest: ConnectorManifestItem) {
       badge: "HS",
     };
   }
-  if (manifest.connector_key === "odoo-ims") {
+  if (key === "odoo-ims") {
     return {
       title: "Odoo",
       category: "ERP / Inventory",
+      group: "native" as const,
       summary: "Manages products, warehouse locations, and stock quantities.",
       defaultUrl: "http://localhost:8069",
       defaultAuth: "api_key",
@@ -137,10 +253,11 @@ function providerMeta(manifest: ConnectorManifestItem) {
       badge: "OD",
     };
   }
-  if (manifest.connector_key === "erpnext-vms") {
+  if (key === "erpnext-vms") {
     return {
       title: "ERPNext",
       category: "ERP / Vendor Management",
+      group: "native" as const,
       summary: "Manages vendors, purchasing records, and item inventory.",
       defaultUrl: "https://your-company.erpnext.com",
       defaultAuth: "api_key",
@@ -148,20 +265,66 @@ function providerMeta(manifest: ConnectorManifestItem) {
       badge: "EN",
     };
   }
+  if (key === "generic-rest") {
+    return {
+      title: "Generic REST API",
+      category: "REST Protocol",
+      group: "generic" as const,
+      summary: "Connect any JSON/REST service with configurable endpoints and auth.",
+      defaultUrl: "https://api.example.com",
+      defaultAuth: "bearer_token",
+      credHint: "Provide your REST API bearer token, API key, or Basic credentials.",
+      badge: "RS",
+    };
+  }
+  if (key === "generic-graphql") {
+    return {
+      title: "Generic GraphQL",
+      category: "GraphQL Protocol",
+      group: "generic" as const,
+      summary: "Connect any GraphQL endpoint with schema introspection and queries.",
+      defaultUrl: "https://api.example.com/graphql",
+      defaultAuth: "bearer_token",
+      credHint: "Provide your GraphQL endpoint bearer token or API key.",
+      badge: "GQ",
+    };
+  }
+  if (key === "generic-soap") {
+    return {
+      title: "Generic SOAP / XML",
+      category: "SOAP Protocol",
+      group: "generic" as const,
+      summary: "Connect legacy WSDL/SOAP XML enterprise services.",
+      defaultUrl: "https://api.example.com/soap",
+      defaultAuth: "basic",
+      credHint: "Provide Basic auth or WS-Security credentials for your SOAP service.",
+      badge: "SP",
+    };
+  }
   return {
-    title: manifest.is_test_provider
+    title: opts?.isTest
       ? "Local Test Provider"
-      : manifest.product_name || manifest.connector_key,
-    category: manifest.is_test_provider ? "NON-PRODUCTION" : "Connector",
+      : opts?.productName || key,
+    category: opts?.isTest ? "NON-PRODUCTION" : "Connector",
+    group: opts?.isTest ? ("demo" as const) : ("generic" as const),
     summary:
-      manifest.description ||
+      opts?.description ||
       "Practice test system for validating connections and workflows safely.",
     defaultUrl: "http://test-provider:8100",
-    defaultAuth: manifest.auth_methods[0] || "api_key",
+    defaultAuth: opts?.authMethods?.[0] || "api_key",
     credHint:
       "Use the Local Test Provider API key or token configured in your test environment.",
     badge: "TP",
   };
+}
+
+function providerMeta(manifest: ConnectorManifestItem) {
+  return providerMetaByKey(manifest.connector_key, {
+    isTest: manifest.is_test_provider,
+    productName: manifest.product_name,
+    description: manifest.description ?? undefined,
+    authMethods: manifest.auth_methods,
+  });
 }
 
 function friendlyStatus(c: ConnectionItem): {
@@ -212,6 +375,11 @@ export default function ConnectionsPage() {
   >({});
   const [lastSyncByConn, setLastSyncByConn] = useState<Record<string, string>>(
     {}
+  );
+  const [adapters, setAdapters] = useState<ProviderAdapterItem[]>([]);
+  const [adaptersError, setAdaptersError] = useState<string | null>(null);
+  const [selectingAdapterKey, setSelectingAdapterKey] = useState<string | null>(
+    null
   );
   const [hubspotTemplate, setHubspotTemplate] = useState<Record<
     string,
@@ -304,24 +472,30 @@ export default function ConnectionsPage() {
   async function loadAll() {
     setLoading(true);
     setError(null);
+    setAdaptersError(null);
     try {
       const [mData, cData, adaptersData, syncRuns] = await Promise.all([
         apiRequest<ConnectorManifestItem[]>("/api/v1/connectors"),
         apiRequest<ConnectionItem[]>("/api/v1/connections"),
-        apiRequest<
-          Array<{
-            adapter_key: string;
-            manifest_template: Record<string, unknown>;
-          }>
-        >("/api/v1/integrations/adapters").catch(() => []),
+        apiRequest<ProviderAdapterItem[]>("/api/v1/integrations/adapters").catch(
+          (err) => {
+            setAdaptersError(
+              err instanceof RchApiError
+                ? err.message
+                : "Failed to load connector provider catalog."
+            );
+            return [] as ProviderAdapterItem[];
+          }
+        ),
         apiRequest<SyncRunItem[]>("/api/v1/sync/runs").catch(() => []),
       ]);
+      setAdapters(adaptersData);
       const hs = adaptersData.find((a) => a.adapter_key === "hubspot-crm");
-      if (hs) setHubspotTemplate(hs.manifest_template);
+      if (hs) setHubspotTemplate(buildManifestFromAdapter(hs));
       const erp = adaptersData.find((a) => a.adapter_key === "erpnext-vms");
-      if (erp) setErpnextTemplate(erp.manifest_template);
+      if (erp) setErpnextTemplate(buildManifestFromAdapter(erp));
       const odoo = adaptersData.find((a) => a.adapter_key === "odoo-ims");
-      if (odoo) setOdooTemplate(odoo.manifest_template);
+      if (odoo) setOdooTemplate(buildManifestFromAdapter(odoo));
 
       setManifests(mData);
       setConnections(cData);
@@ -513,6 +687,33 @@ export default function ConnectionsPage() {
     );
     setError(null);
     setWizardStep(2);
+  }
+
+  async function selectAdapterCard(adapter: ProviderAdapterItem) {
+    setError(null);
+    const existingActive = activeManifests.find(
+      (m) => m.connector_key === adapter.adapter_key
+    );
+    if (existingActive) {
+      selectProvider(existingActive);
+      return;
+    }
+    setSelectingAdapterKey(adapter.adapter_key);
+    try {
+      const created = await apiRequest<ConnectorManifestItem>(
+        "/api/v1/connectors",
+        {
+          method: "POST",
+          body: buildManifestFromAdapter(adapter),
+        }
+      );
+      setManifests((prev) => [created, ...prev]);
+      selectProvider(created);
+    } catch (err) {
+      setError(friendlyVerifyError(err));
+    } finally {
+      setSelectingAdapterKey(null);
+    }
   }
 
   function isStep2Valid(): boolean {
@@ -914,82 +1115,201 @@ export default function ConnectionsPage() {
                 {/* STEP 1: CHOOSE YOUR SYSTEM */}
                 {wizardStep === 1 && (
                   <div className="stack">
-                    {activeManifests.length === 0 ? (
+                    {adaptersError && (
+                      <div className="alert-banner alert-danger">
+                        <span>
+                          Could not load connector providers: {adaptersError}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          onClick={loadAll}
+                        >
+                          Retry
+                        </button>
+                      </div>
+                    )}
+                    {adapters.length === 0 && activeManifests.length === 0 && !adaptersError ? (
                       <EmptyState
-                        title="No active connectors available"
-                        description="Open Advanced settings below to enable HubSpot, Odoo, ERPNext, or the Local Test Provider."
+                        title="No connector providers available"
+                        description="Check backend adapter registration or open Advanced settings below."
                       />
                     ) : (
-                      <div className="wizard-choice-grid">
-                        {activeManifests.map((m) => {
-                          const meta = providerMeta(m);
-                          const wh = Boolean(
-                            (
-                              m.webhook_capabilities as
-                                | { supported?: boolean }
-                                | undefined
-                            )?.supported
-                          );
-                          return (
-                            <motion.button
-                              key={m.id}
-                              type="button"
-                              whileHover={{ y: -2 }}
-                              whileTap={{ scale: 0.99 }}
-                              transition={{ duration: 0.14 }}
-                              className={`wizard-choice ${selectedManifestId === m.id ? "selected" : ""}`}
-                              onClick={() => selectProvider(m)}
-                            >
-                              <div
-                                className="row"
-                                style={{
-                                  justifyContent: "space-between",
-                                  width: "100%",
-                                }}
-                              >
-                                <div className="row" style={{ gap: 10 }}>
-                                  <span
-                                    className="brand-mark"
-                                    style={{ width: 28, height: 28, fontSize: 11 }}
-                                  >
-                                    {meta.badge}
-                                  </span>
-                                  <span
+                      (() => {
+                        const catalogCards: Array<{
+                          key: string;
+                          adapter?: ProviderAdapterItem;
+                          manifest?: ConnectorManifestItem;
+                          meta: ReturnType<typeof providerMetaByKey>;
+                          authMethods: string[];
+                          webhooksSupported: boolean;
+                          isTest: boolean;
+                        }> =
+                          adapters.length > 0
+                            ? adapters.map((adapter) => {
+                                const matchingManifest = activeManifests.find(
+                                  (m) => m.connector_key === adapter.adapter_key
+                                );
+                                return {
+                                  key: adapter.adapter_key,
+                                  adapter,
+                                  manifest: matchingManifest,
+                                  meta: providerMetaByKey(adapter.adapter_key, {
+                                    isTest: adapter.is_test_provider,
+                                    productName: adapter.product_name,
+                                    description: adapter.description,
+                                    authMethods: adapter.supported_auth_methods,
+                                  }),
+                                  authMethods: adapter.supported_auth_methods,
+                                  webhooksSupported: adapter.supports_webhooks,
+                                  isTest: adapter.is_test_provider,
+                                };
+                              })
+                            : activeManifests.map((m) => ({
+                                key: m.id,
+                                manifest: m,
+                                meta: providerMeta(m),
+                                authMethods: m.auth_methods,
+                                webhooksSupported: Boolean(
+                                  (
+                                    m.webhook_capabilities as
+                                      | { supported?: boolean }
+                                      | undefined
+                                  )?.supported
+                                ),
+                                isTest: m.is_test_provider,
+                              }));
+
+                        const groups: Array<{
+                          id: "native" | "generic" | "demo";
+                          heading: string;
+                        }> = [
+                          { id: "native", heading: "Native Integrations" },
+                          { id: "generic", heading: "Generic Protocol Adapters" },
+                          { id: "demo", heading: "Development & Demo" },
+                        ];
+
+                        return (
+                          <div className="stack" style={{ gap: 18 }}>
+                            {groups.map((grp) => {
+                              const items = catalogCards.filter(
+                                (c) => c.meta.group === grp.id
+                              );
+                              if (items.length === 0) return null;
+                              return (
+                                <div key={grp.id} className="stack" style={{ gap: 10 }}>
+                                  <div
                                     style={{
-                                      fontSize: 15,
+                                      fontSize: 12,
                                       fontWeight: 600,
-                                      color: "var(--text-primary)",
+                                      textTransform: "uppercase",
+                                      letterSpacing: "0.06em",
+                                      color: "var(--text-muted)",
                                     }}
                                   >
-                                    {meta.title}
-                                  </span>
+                                    {grp.heading}
+                                  </div>
+                                  <div className="wizard-choice-grid">
+                                    {items.map((item) => {
+                                      const isSelected = Boolean(
+                                        item.manifest &&
+                                          selectedManifestId === item.manifest.id
+                                      );
+                                      const isBusy =
+                                        selectingAdapterKey === item.key;
+                                      return (
+                                        <motion.button
+                                          key={item.key}
+                                          type="button"
+                                          disabled={Boolean(selectingAdapterKey)}
+                                          whileHover={{ y: -2 }}
+                                          whileTap={{ scale: 0.99 }}
+                                          transition={{ duration: 0.14 }}
+                                          className={`wizard-choice ${isSelected ? "selected" : ""}`}
+                                          onClick={() => {
+                                            if (item.adapter) {
+                                              selectAdapterCard(item.adapter);
+                                            } else if (item.manifest) {
+                                              selectProvider(item.manifest);
+                                            }
+                                          }}
+                                        >
+                                          <div
+                                            className="row"
+                                            style={{
+                                              justifyContent: "space-between",
+                                              width: "100%",
+                                            }}
+                                          >
+                                            <div className="row" style={{ gap: 10 }}>
+                                              <span
+                                                className="brand-mark"
+                                                style={{
+                                                  width: 28,
+                                                  height: 28,
+                                                  fontSize: 11,
+                                                }}
+                                              >
+                                                {item.meta.badge}
+                                              </span>
+                                              <span
+                                                style={{
+                                                  fontSize: 15,
+                                                  fontWeight: 600,
+                                                  color: "var(--text-primary)",
+                                                }}
+                                              >
+                                                {item.meta.title}
+                                              </span>
+                                            </div>
+                                            <StatusBadge
+                                              tone={item.isTest ? "warn" : "info"}
+                                            >
+                                              {item.meta.category}
+                                            </StatusBadge>
+                                          </div>
+                                          <span className="section-subtitle">
+                                            {item.meta.summary}
+                                          </span>
+                                          <div
+                                            className="row"
+                                            style={{
+                                              flexWrap: "wrap",
+                                              gap: 6,
+                                              marginTop: 4,
+                                            }}
+                                          >
+                                            <StatusBadge tone="neutral">
+                                              Auth:{" "}
+                                              {item.authMethods[0] || "api_key"}
+                                            </StatusBadge>
+                                            {item.webhooksSupported && (
+                                              <StatusBadge tone="neutral">
+                                                Webhooks
+                                              </StatusBadge>
+                                            )}
+                                            <StatusBadge
+                                              tone={
+                                                item.manifest ? "ok" : "neutral"
+                                              }
+                                            >
+                                              {isBusy
+                                                ? "Enabling..."
+                                                : item.manifest
+                                                  ? "Ready"
+                                                  : "Available"}
+                                            </StatusBadge>
+                                          </div>
+                                        </motion.button>
+                                      );
+                                    })}
+                                  </div>
                                 </div>
-                                <StatusBadge
-                                  tone={m.is_test_provider ? "warn" : "info"}
-                                >
-                                  {meta.category}
-                                </StatusBadge>
-                              </div>
-                              <span className="section-subtitle">
-                                {meta.summary}
-                              </span>
-                              <div
-                                className="row"
-                                style={{ flexWrap: "wrap", gap: 6, marginTop: 4 }}
-                              >
-                                <StatusBadge tone="neutral">
-                                  Auth: {m.auth_methods[0] || "api_key"}
-                                </StatusBadge>
-                                {wh && (
-                                  <StatusBadge tone="neutral">
-                                    Webhooks supported
-                                  </StatusBadge>
-                                )}
-                              </div>
-                            </motion.button>
-                          );
-                        })}
-                      </div>
+                              );
+                            })}
+                          </div>
+                        );
+                      })()
                     )}
                   </div>
                 )}

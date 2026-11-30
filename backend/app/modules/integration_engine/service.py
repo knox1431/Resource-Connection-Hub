@@ -12,6 +12,7 @@ from app.core.security import TenantContext
 from app.modules.audit.service import record_audit_event
 from app.modules.connector_registry.models import ConnectorManifest
 from app.modules.integration_engine.adapters import (
+    GENERIC_SYSTEM_CATEGORIES,
     ProviderAdapter,
     SystemCategory,
     evaluate_provider_readiness,
@@ -117,7 +118,12 @@ def create_connection(
             code="manifest_not_active",
             message=f"Connector manifest '{manifest.connector_key}@{manifest.connector_version}' is not active.",
         )
-    if payload.auth_method.value not in manifest.auth_methods:
+    explicit_adapter = get_provider_adapter(manifest.connector_key)
+    allowed_methods = set(manifest.auth_methods)
+    if manifest.connector_key == "generic-rest" and explicit_adapter is not None:
+        allowed_methods.update(explicit_adapter.provider_metadata().supported_auth_methods)
+
+    if payload.auth_method.value not in allowed_methods:
         raise RCHError(
             status_code=400,
             error_category="validation_error",
@@ -126,7 +132,25 @@ def create_connection(
                 f"Auth method '{payload.auth_method.value}' is not declared in connector manifest "
                 f"'{manifest.connector_key}@{manifest.connector_version}'."
             ),
-            remediation=f"Choose one of: {', '.join(manifest.auth_methods)}.",
+            remediation=f"Choose one of: {', '.join(sorted(allowed_methods))}.",
+        )
+
+    health_method = (payload.extra_config or {}).get("health_check_method")
+    if health_method is not None:
+        if str(health_method).upper() not in {"GET", "HEAD", "POST"}:
+            raise RCHError(
+                status_code=400,
+                error_category="validation_error",
+                code="invalid_health_check_method",
+                message=f"Unsupported health_check_method '{health_method}'. Use GET, HEAD, or POST.",
+            )
+    health_path = (payload.extra_config or {}).get("health_check_path")
+    if health_path is not None and str(health_path).strip() and not str(health_path).strip().startswith("/"):
+        raise RCHError(
+            status_code=400,
+            error_category="validation_error",
+            code="invalid_health_check_path",
+            message="health_check_path must start with '/' (for example '/posts/1' or '/health').",
         )
 
     existing = db.execute(
@@ -149,7 +173,6 @@ def create_connection(
     )
 
     # Validate against formal provider adapter contract when connector_key matches a registered adapter
-    explicit_adapter = get_provider_adapter(manifest.connector_key)
     if explicit_adapter is not None:
         cfg_check = explicit_adapter.validate_configuration(
             base_url=validated_url,
@@ -568,6 +591,21 @@ def _classify_execution_operation(
             message=f"Unsupported or disallowed Odoo JSON-RPC method '{odoo_method or 'unknown'}'.",
         )
 
+    protocol = str(resource.get("protocol") or "").strip().lower()
+    if (connector_key in ("generic-graphql", "generic-soap") or protocol in ("graphql", "soap")) and method == "POST":
+        op_type = str(resource.get("operation_type") or "").strip().lower()
+        if op_type in ("read", "list", "create", "update", "delete"):
+            return op_type
+        if res_name.startswith(("list_", "discover_", "search_", "find_")):
+            return "list"
+        if res_name.startswith(("read_", "get_")):
+            return "read"
+        if res_name.startswith("update_"):
+            return "update"
+        if res_name.startswith("delete_"):
+            return "delete"
+        return "create"
+
     if method == "GET":
         if res_name.startswith("list_") or res_name.startswith("discover_"):
             return "list"
@@ -661,7 +699,7 @@ def _enforce_execution_capabilities(
                     f"to an explicitly permitted resource on adapter '{meta.adapter_key}'."
                 ),
             )
-        if meta.system_category == SystemCategory.GENERIC_REST:
+        if meta.system_category in GENERIC_SYSTEM_CATEGORIES:
             rw_caps = manifest.read_write_capabilities or {}
             cap_entry = rw_caps.get(canonical_resource)
             cap_flag = "write" if operation in ("create", "update") else operation
@@ -687,7 +725,7 @@ def _enforce_execution_capabilities(
                     remediation=exc.remediation,
                     details=exc.details,
                 ) from exc
-    elif canonical_resource is not None and meta.system_category != SystemCategory.GENERIC_REST:
+    elif canonical_resource is not None and meta.system_category not in GENERIC_SYSTEM_CATEGORIES:
         adapter.assert_operation_supported(canonical_resource, operation)
 
     # Also enforce manifest.read_write_capabilities when present for the resolved resource
